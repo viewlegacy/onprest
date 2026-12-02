@@ -194,14 +194,13 @@ jobs:
   native-tests:
     needs: changes
     if: needs.changes.outputs.native == 'true'
-    name: native-tests (${{ matrix.os }}, ${{ matrix.suite }})
+    name: native-tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 12
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04-arm, macos-latest, windows-latest]
-        suite: [filesystem, wasm-1, wasm-2]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -210,7 +209,7 @@ jobs:
           cache-dependency-path: '**/go.sum'
       - name: Native OS boundary tests without skips
         shell: bash
-        run: bash scripts/ci_native_tests.sh '${{ matrix.suite }}'
+        run: bash scripts/ci_native_tests.sh
       - uses: actions/upload-artifact@v7
         if: always()
         with:
