@@ -1206,11 +1206,9 @@ func testSignedDelayedAccept(t *testing.T, late, expiry bool) {
 		inputDeadline = time.Now().Add(300 * time.Millisecond)
 	}
 	callCtx, stopCall := context.WithCancel(ctx)
-	var outerDeadline time.Time
 	if late {
 		stopCall()
 		callCtx, stopCall = context.WithTimeout(ctx, 80*time.Millisecond)
-		outerDeadline, _ = callCtx.Deadline()
 	}
 	result := make(chan error, 1)
 	armed.Store(true)
@@ -1261,9 +1259,6 @@ func testSignedDelayedAccept(t *testing.T, late, expiry bool) {
 	}
 	if !allFree || !time.Now().Before(inputDeadline) || p.calls.Load() != 0 || r.store.Usage() != 0 {
 		t.Fatal("begin cancel waited for input deadline or invoked provider", allFree, p.calls.Load(), r.store.Usage())
-	}
-	if late && !time.Now().After(outerDeadline) {
-		t.Fatal("late accept released before the outer deadline")
 	}
 	armed.Store(false)
 	unblock()

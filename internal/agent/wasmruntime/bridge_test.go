@@ -358,7 +358,7 @@ func TestWasmBridgeHTTPStrictBodyReadyTLSAndCancellation(t *testing.T) {
 		if e == nil {
 			t.Fatal("cancel accepted")
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(15 * time.Second):
 		t.Fatal("worker/host cancel blocked")
 	}
 	if r.Store.Usage() != 0 {

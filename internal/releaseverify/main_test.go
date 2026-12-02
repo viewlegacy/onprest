@@ -333,7 +333,7 @@ func TestTamperedReleaseIsRejected(t *testing.T) {
 		{name: "extract with another version", archive: linux, args: func(a []string) { a[2], a[3] = "1.2.11", "v1.2.11" }},
 		{name: "extract with mismatched tag", archive: linux, args: func(a []string) { a[3] = "v1.2.11" }},
 		{name: "extract with another SHA", archive: linux, args: func(a []string) { a[4] = strings.Repeat("0", 40) }},
-		{name: "extract with another run", archive: linux, args: func(a []string) { a[5] = "https://github.com/example/onprest/actions/runs/123" }},
+		{name: "extract with another run", archive: linux, args: func(a []string) { a[5] = "https://github.com/viewlegacy/onprest/actions/runs/124" }},
 		{name: "extract as another target", archive: linux, target: "linux/arm64"},
 		{name: "extract quickstart as platform archive", archive: quickstartAssetName, target: "linux/amd64"},
 	} {

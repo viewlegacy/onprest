@@ -128,7 +128,7 @@ func TestMCPFileResponseCapacityRefusesAndRecoversThroughHandlers(t *testing.T) 
 		entered.Add(1)
 		select {
 		case <-gate:
-		case <-time.After(2 * time.Second):
+		case <-time.After(30 * time.Second):
 		}
 		return agentResponse{ID: req.ID, Result: json.RawMessage(`{"count":0}`)}
 	})
