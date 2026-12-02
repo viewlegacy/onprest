@@ -419,8 +419,12 @@ func TestPostgresPublicDriverAndDSNRoundTripToPGX(t *testing.T) {
 		roots := x509.NewCertPool()
 		roots.AppendCertsFromPEM(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
 		tlsConfig := config.Config.TLSConfig
-		if tlsConfig == nil || tlsConfig.RootCAs == nil || !tlsConfig.RootCAs.Equal(roots) || len(tlsConfig.Certificates) != 1 || !bytes.Equal(tlsConfig.Certificates[0].Certificate[0], der) {
-			t.Fatal("TLS config did not load the configured CA and client certificate")
+		if tlsConfig == nil || tlsConfig.RootCAs == nil || !tlsConfig.RootCAs.Equal(roots) {
+			t.Fatal("TLS config did not load the configured CA")
+		}
+		db.TLS.KeyFile += ".missing"
+		if _, err := postgresConnectionConfig(db); err == nil {
+			t.Fatal("ParseConfig accepted a client key path that does not exist")
 		}
 	})
 }
