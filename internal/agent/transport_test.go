@@ -762,13 +762,27 @@ func TestTransportSignedReconnectInvalidatesInputOutputAndOldFileIDs(t *testing.
 	}
 }
 
+func TestInputRecentRetentionDefaultIsExecutionPlusTransfer(t *testing.T) {
+	for _, tc := range []struct{ execution, transfer time.Duration }{{5 * time.Second, 60 * time.Second}, {0, 15 * time.Second}, {time.Hour, 0}} {
+		if got := inputRecentRetention(tc.execution, tc.transfer); got != tc.execution+tc.transfer {
+			t.Fatal(tc, got)
+		}
+	}
+}
+
 func TestTransportSignedOutputOwnersReserveCapacityBeyondRecentExpiry(t *testing.T) {
+	previous := inputRecentRetention
+	inputRecentRetention = func(time.Duration, time.Duration) time.Duration { return 50 * time.Millisecond }
+	defer func() { inputRecentRetention = previous }()
 	r, p, conn, _, _, cleanup := signedInputPeerConnections(t, "long-ttl")
 	defer cleanup()
 	ids := []string{"owner-a", "owner-b", "owner-c"}
 	var first contract.PublicFileDescriptor
+	var expired time.Time
 	for _, id := range ids {
-		inputBegin(t, r, conn, id, time.Now().Add(100*time.Millisecond))
+		deadline := time.Now().Add(100 * time.Millisecond)
+		expired = deadline.Add(50 * time.Millisecond)
+		inputBegin(t, r, conn, id, deadline)
 		conn.WriteText(protocol.MustJSON(protocol.Frame{Type: "request_commit", ID: id, Params: map[string]any{}, Files: []protocol.FileBinding{}}))
 		raw, e := conn.ReadText()
 		var response protocol.Response
@@ -780,8 +794,7 @@ func TestTransportSignedOutputOwnersReserveCapacityBeyondRecentExpiry(t *testing
 			first = result.Files[0]
 		}
 	}
-	// begin-time recent budget is 100ms + 1s execution + 2s output transfer.
-	time.Sleep(3200 * time.Millisecond)
+	time.Sleep(time.Until(expired.Add(60 * time.Millisecond)))
 	conn.SetReadDeadline(time.Now().Add(3 * time.Second))
 	snapshot, _ := r.versioned.Snapshot("run")
 	begin := protocol.Frame{Type: "request_begin", ID: ids[0], Capability: "run", CallerBinding: "caller", DefinitionHash: snapshot.DefinitionHash(), InputDeadline: time.Now().Add(time.Second)}
@@ -998,7 +1011,7 @@ func (b *transportLogBuffer) String() string {
 	return b.buffer.String()
 }
 func TestTransportSignedMalformedIDsCloseBeforeAdmissionAndPreserveReplacementRune(t *testing.T) {
-	for _, id := range [][]byte{[]byte(`""`), []byte(`"` + strings.Repeat("x", 257) + `"`), []byte(`"` + strings.Repeat("x", 2000) + `"`), []byte{'"', 0xff, '"'}, []byte(`"\ud800"`), []byte(`"\udfff"`), []byte(`"nul\u0000id"`)} {
+	for _, id := range [][]byte{[]byte(`""`), []byte(`"` + strings.Repeat("x", 257) + `"`), []byte(`"` + strings.Repeat("x", 2000) + `"`), []byte(`"` + strings.Repeat("h", (16<<20)-1024) + `"`), []byte{'"', 0xff, '"'}, []byte(`"\ud800"`), []byte(`"\udfff"`), []byte(`"nul\u0000id"`)} {
 		t.Run(fmt.Sprintf("%x", id[:min(len(id), 8)]), func(t *testing.T) {
 			r, p, conn, cleanup := signedInputPeer(t, "capture-logs")
 			defer cleanup()
@@ -1057,6 +1070,22 @@ func TestTransportRealSignedLateAcceptUsesFixedInputBudget(t *testing.T) {
 }
 func TestTransportRealSignedRecentInputConflictExpiryAndOutputReopen(t *testing.T) {
 	testSignedDelayedAccept(t, false, true)
+	previous := inputRecentRetention
+	inputRecentRetention = func(time.Duration, time.Duration) time.Duration { return 50 * time.Millisecond }
+	defer func() { inputRecentRetention = previous }()
+	r, p, conn, cleanup := signedInputPeer(t)
+	defer cleanup()
+	deadline := time.Now().Add(100 * time.Millisecond)
+	inputBegin(t, r, conn, "recent", deadline)
+	inputError(t, conn, "EXECUTION_TIMEOUT")
+	snapshot, _ := r.versioned.Snapshot("run")
+	conn.WriteText(protocol.MustJSON(protocol.Frame{Type: "request_begin", ID: "recent", Capability: "run", CallerBinding: "caller", DefinitionHash: snapshot.DefinitionHash(), InputDeadline: time.Now().Add(time.Second)}))
+	inputError(t, conn, "CONFLICT")
+	time.Sleep(time.Until(deadline.Add(50*time.Millisecond + 60*time.Millisecond)))
+	inputBegin(t, r, conn, "recent", time.Now().Add(time.Second))
+	if p.calls.Load() != 0 {
+		t.Fatal("expired input ID executed provider")
+	}
 }
 func testSignedDelayedAccept(t *testing.T, late, expiry bool) {
 	reserve, e := net.Listen("tcp", "127.0.0.1:0")
@@ -1194,10 +1223,13 @@ func testSignedDelayedAccept(t *testing.T, late, expiry bool) {
 	case <-time.After(time.Second):
 		t.Fatal("accept did not reach delay proxy")
 	}
-	stopCall()
-	if e := <-result; !errors.Is(e, context.Canceled) {
+	if !late {
+		stopCall()
+	}
+	if e := <-result; !errors.Is(e, context.Canceled) && !(late && errors.Is(e, context.DeadlineExceeded)) {
 		t.Fatal("canceled begin", e)
 	}
+	defer stopCall()
 	if _, e := server.TransferInput(ctx, protocol.Frame{Type: "request_begin", ID: "cancel-before-accept", Capability: "run", CallerBinding: "caller", DefinitionHash: snapshot.DefinitionHash(), InputDeadline: time.Now().Add(time.Second)}, map[string]any{}, nil); e == nil || e.Error() != "CONFLICT" || beginWrites.Load() != 1 || p.calls.Load() != 0 {
 		t.Fatal("recent input ID reused or transmitted", e, beginWrites.Load(), p.calls.Load())
 	}
@@ -1230,11 +1262,8 @@ func testSignedDelayedAccept(t *testing.T, late, expiry bool) {
 	if !allFree || !time.Now().Before(inputDeadline) || p.calls.Load() != 0 || r.store.Usage() != 0 {
 		t.Fatal("begin cancel waited for input deadline or invoked provider", allFree, p.calls.Load(), r.store.Usage())
 	}
-	if late {
-		time.Sleep(time.Until(outerDeadline.Add(5*time.Second + 60*time.Millisecond)))
-		if !time.Now().Before(inputDeadline.Add(5 * time.Second)) {
-			t.Fatal("late-accept test exceeded begin discard budget")
-		}
+	if late && !time.Now().After(outerDeadline) {
+		t.Fatal("late accept released before the outer deadline")
 	}
 	armed.Store(false)
 	unblock()
@@ -1244,20 +1273,18 @@ func testSignedDelayedAccept(t *testing.T, late, expiry bool) {
 		t.Fatal("late accept broke healthy connection", e, response.Error)
 	}
 	if expiry {
-		time.Sleep(time.Until(inputDeadline.Add(time.Second + 2*time.Second + 5*time.Second + 60*time.Millisecond)))
-		response, e = server.TransferInput(ctx, protocol.Frame{Type: "request_begin", ID: "cancel-before-accept", Capability: "run", CallerBinding: "caller", DefinitionHash: snapshot.DefinitionHash(), InputDeadline: time.Now().Add(time.Second)}, map[string]any{}, nil)
-		if e != nil || response.Error != nil || p.calls.Load() != 2 || beginWrites.Load() != 3 {
-			t.Fatal("expired input ID remained reserved", e, response.Error, p.calls.Load(), beginWrites.Load())
-		}
 		var value contract.ResultValue
 		if json.Unmarshal(response.Result, &value) != nil || len(value.Files) != 1 {
 			t.Fatal(string(response.Result))
 		}
 		file := value.Files[0]
 		for range 2 {
-			if e := server.TransferOutput(ctx, "cancel-before-accept", file.ID, file.SizeBytes, file.SHA256, func(_ context.Context, b []byte) (int, error) { return len(b), nil }); e != nil {
+			if e := server.TransferOutput(ctx, "after-cancel", file.ID, file.SizeBytes, file.SHA256, func(_ context.Context, b []byte) (int, error) { return len(b), nil }); e != nil {
 				t.Fatal("recent request prevented repeat output read", e)
 			}
+		}
+		if _, e := server.TransferInput(ctx, protocol.Frame{Type: "request_begin", ID: "after-cancel", Capability: "run", CallerBinding: "caller", DefinitionHash: snapshot.DefinitionHash(), InputDeadline: time.Now().Add(time.Second)}, map[string]any{}, nil); e == nil || e.Error() != "CONFLICT" || p.calls.Load() != 1 {
+			t.Fatal("recent input ID reused after output", e, p.calls.Load())
 		}
 	}
 }

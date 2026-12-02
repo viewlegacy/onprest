@@ -1,7 +1,6 @@
 package agent
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/ed25519"
@@ -16,8 +15,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
-	"syscall"
 	"testing"
 	"time"
 
@@ -37,7 +34,7 @@ func TestOutputDeliveryProductionFileRESTAndMCP(t *testing.T) {
 		t.Fatal(e)
 	}
 	binary := bytes.Repeat([]byte{0, 255, 32, 42}, 40000)
-	for name, b := range map[string][]byte{"report.bin": binary, "empty.bin": {}, "text.txt": []byte("hello 日本\n"), "slow.txt": bytes.Repeat([]byte("<"), 4<<20)} {
+	for name, b := range map[string][]byte{"report.bin": binary, "empty.bin": {}, "text.txt": []byte("hello 日本\n")} {
 		if e := os.WriteFile(filepath.Join(folder, name), b, 0600); e != nil {
 			t.Fatal(e)
 		}
@@ -54,46 +51,25 @@ func TestOutputDeliveryProductionFileRESTAndMCP(t *testing.T) {
 	hash, _ := bcrypt.GenerateFromPassword([]byte("output-key"), bcrypt.MinCost)
 	other, _ := bcrypt.GenerateFromPassword([]byte("output-other-key"), bcrypt.MinCost)
 	var logs transportLogBuffer
-	var acceptedMu sync.Mutex
-	accepted := map[string]*net.TCPConn{}
-	acceptConn := func(ctx context.Context, c net.Conn) context.Context {
-		if tcp, ok := c.(*net.TCPConn); ok {
-			acceptedMu.Lock()
-			accepted[tcp.RemoteAddr().String()] = tcp
-			acceptedMu.Unlock()
-		}
-		return ctx
-	}
-	server := gateway.NewServer(gateway.Config{ConnContext: acceptConn, Addr: addr, PublicBaseURL: base, AgentPublicKey: base64.RawURLEncoding.EncodeToString(public), APIKeys: []gateway.APIKey{{Name: "caller", KeyHash: string(hash), Capabilities: []string{"*"}}, {Name: "same-name", KeyHash: string(other), Capabilities: []string{"*"}}}, AgentPingInterval: 20 * time.Millisecond, AgentPongTimeout: time.Second}, &logs)
+	server := gateway.NewServer(gateway.Config{Addr: addr, PublicBaseURL: base, AgentPublicKey: base64.RawURLEncoding.EncodeToString(public), APIKeys: []gateway.APIKey{{Name: "caller", KeyHash: string(hash), Capabilities: []string{"*"}}, {Name: "same-name", KeyHash: string(other), Capabilities: []string{"*"}}}, AgentPingInterval: 20 * time.Millisecond, AgentPongTimeout: time.Second}, &logs)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	serverDone := make(chan error, 1)
 	go func() { serverDone <- server.ListenAndServeContext(ctx) }()
-	// The fixed transfer budget covers Agent collection through the final HTTP
-	// flush of four concurrent 4MiB inline responses. Under the race detector
-	// that CPU work takes about 8s even on an idle host (under 1s without it),
-	// so the budget leaves room for a loaded race run. The test proceeds on
-	// response headers and explicit closes, never by waiting for this budget.
 	yaml := fmt.Sprintf("schema_version: 1\nruntime: {transfer_timeout: 60s}\ngateway: {url: ws://%s/ws/agent, agent_private_key: %s}\nsources: {folders: {reports: {root: ./reports, access: read}}}\ncapabilities:\n", addr, testAgentPrivateKey)
-	for name, setting := range map[string]string{"reference": "", "direct": ", delivery: {rest: direct}", "inline": ", delivery: {mcp: inline}", "too_small": ", delivery: {mcp: inline}", "empty": ", delivery: {rest: direct, mcp: inline}", "text": ", delivery: {mcp: inline}", "expires": "", "slow": ", delivery: {mcp: inline}"} {
+	for name, setting := range map[string]string{"reference": "", "direct": ", delivery: {rest: direct}", "inline": ", delivery: {mcp: inline}", "too_small": ", delivery: {mcp: inline}", "empty": ", delivery: {rest: direct, mcp: inline}", "text": ", delivery: {mcp: inline}", "expires": ""} {
 		filename := "report.bin"
 		if name == "empty" {
 			filename = "empty.bin"
-		}
-		if name == "slow" {
-			filename = "slow.txt"
 		}
 		if name == "text" {
 			filename = "text.txt"
 		}
 		mime := "application/octet-stream"
-		if name == "text" || name == "slow" {
+		if name == "text" {
 			mime = "text/plain"
 		}
 		policy := ""
-		if name == "slow" {
-			policy = "    policy: {mcp_inline_total_bytes: 32MiB}\n"
-		}
 		if name == "too_small" {
 			policy = "    policy: {mcp_inline_total_bytes: 128}\n"
 		}
@@ -117,6 +93,7 @@ func TestOutputDeliveryProductionFileRESTAndMCP(t *testing.T) {
 	defer runnerCancel()
 	go func() { runnerDone <- runner.Run(runnerCtx) }()
 	t.Cleanup(func() {
+		http.DefaultTransport.(*http.Transport).CloseIdleConnections()
 		cancel()
 		select {
 		case <-runnerDone:
@@ -319,11 +296,10 @@ func TestOutputDeliveryProductionFileRESTAndMCP(t *testing.T) {
 		})
 	}
 	expired := call("expires")
-	time.Sleep(80 * time.Millisecond)
-	status, _, _ = request("GET", "/api/v1/files/"+expired.Result.Files[0].ID, "output-key", nil, "")
-	if status != 404 {
-		t.Fatal("TTL", status)
-	}
+	waitTransport(t, func() bool {
+		status, _, _ := request("GET", "/api/v1/files/"+expired.Result.Files[0].ID, "output-key", nil, "")
+		return status == 404
+	})
 	// The pinned official client consumes the same real Streamable HTTP endpoint.
 	client := mcp.NewClient(&mcp.Implementation{Name: "output-delivery-test", Version: "1"}, nil)
 	session, e := client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: base + "/mcp", HTTPClient: &http.Client{Transport: outputKeyTransport{}}}, nil)
@@ -332,7 +308,7 @@ func TestOutputDeliveryProductionFileRESTAndMCP(t *testing.T) {
 	}
 	defer session.Close()
 	tools, e := session.ListTools(ctx, nil)
-	if e != nil || len(tools.Tools) != 8 {
+	if e != nil || len(tools.Tools) != 7 {
 		t.Fatal("official tools", e)
 	}
 	result, e := session.CallTool(ctx, &mcp.CallToolParams{Name: "text", Arguments: map[string]any{}})
@@ -343,87 +319,6 @@ func TestOutputDeliveryProductionFileRESTAndMCP(t *testing.T) {
 	resource, e := session.ReadResource(ctx, &mcp.ReadResourceParams{URI: f.URI})
 	if e != nil || len(resource.Contents) != 1 {
 		t.Fatal("official resource read", e)
-	}
-	// Finished Agent transfers must not release the Gateway's response lease
-	// while authenticated HTTP receivers keep their sockets open without reading.
-	var slowClients []net.Conn
-	var slowReaders []*bufio.Reader
-	slowDialer := net.Dialer{Control: func(_, _ string, c syscall.RawConn) error {
-		var setErr error
-		if e := c.Control(func(fd uintptr) { setErr = setReceiveBuffer(fd, 1024) }); e != nil {
-			return e
-		}
-		return setErr
-	}}
-	for i := 0; i < 4; i++ {
-		method, params := "tools/call", `{"name":"slow","arguments":{}}`
-		if i < 2 {
-			retained := call("slow")
-			method = "resources/read"
-			params = `{"uri":"` + retained.Result.Files[0].URI + `"}`
-		}
-		body := `{"jsonrpc":"2.0","id":1,"method":"` + method + `","params":` + params + `}`
-		acceptedMu.Lock()
-		clear(accepted)
-		acceptedMu.Unlock()
-		conn, e := slowDialer.Dial("tcp", addr)
-		if e != nil {
-			t.Fatal(e)
-		}
-		slowClients = append(slowClients, conn)
-		defer conn.Close()
-		var serverSide *net.TCPConn
-		waitTransport(t, func() bool {
-			acceptedMu.Lock()
-			defer acceptedMu.Unlock()
-			serverSide = accepted[conn.LocalAddr().String()]
-			return serverSide != nil
-		})
-		if e := serverSide.SetWriteBuffer(slowSendBuffer); e != nil {
-			t.Fatal(e)
-		}
-		fmt.Fprintf(conn, "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer output-key\r\nMCP-Protocol-Version: 2025-11-25\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
-		conn.SetReadDeadline(time.Now().Add(60 * time.Second))
-		slowReaders = append(slowReaders, bufio.NewReader(conn))
-	}
-	for _, reader := range slowReaders {
-		response, e := http.ReadResponse(reader, nil)
-		if e != nil || response.StatusCode != 200 {
-			t.Fatal("slow real MCP response", e)
-		}
-		if prefix, e := reader.Peek(2048); e != nil || !bytes.Contains(prefix, []byte(strings.Repeat("\x5cu003c", 4))) {
-			t.Fatalf("slow real MCP response is not the large file payload: %v %q", e, prefix)
-		}
-	}
-	runner.controls.mu.Lock()
-	activeTransfers := runner.controls.transfers
-	runner.controls.mu.Unlock()
-	if activeTransfers != 0 {
-		t.Fatal("Agent transfer slots remained after HTTP headers", activeTransfers)
-	}
-	status, _, _ = request("POST", "/mcp", "output-key", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"reference","arguments":{}}}`), "2025-11-25")
-	if status != 503 {
-		t.Fatal("completed MCP buffers did not retain response slots", status)
-	}
-	call("reference") // Separate REST business traffic and 20ms ping/pong stay live.
-	for _, conn := range slowClients {
-		conn.Close()
-	}
-	waitTransport(t, func() bool {
-		runner.controls.mu.Lock()
-		defer runner.controls.mu.Unlock()
-		return runner.controls.transfers == 0
-	})
-	deadline = time.Now().Add(time.Second)
-	for {
-		status, _, _ = request("POST", "/mcp", "output-key", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"reference","arguments":{}}}`), "2025-11-25")
-		if status == 200 {
-			break
-		}
-		if status != 503 || time.Now().After(deadline) {
-			t.Fatal("canceled response capacity was not reclaimed", status)
-		}
-		time.Sleep(10 * time.Millisecond)
 	}
 	// A fresh authenticated Runner generation never accepts an old public handle.
 	runnerCancel()

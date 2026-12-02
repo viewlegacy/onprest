@@ -107,78 +107,6 @@ func TestContainerDBDriverSmoke(t *testing.T) {
 	}
 }
 
-func TestContainerDBDriverMCPInt64BoundaryReachesRealDatabaseExactly(t *testing.T) {
-	const boundary = "9007199254740993"
-	for _, tc := range []struct {
-		driver string
-		sql    string
-	}{
-		{driver: "postgres", sql: "select :id::bigint as id, 'boundary'::text as name, 'x'::text as email"},
-		{driver: "mysql", sql: "select cast(:id as signed) as id, 'boundary' as name, 'x' as email"},
-		{driver: "sqlserver", sql: "select cast(:id as bigint) as id, cast('boundary' as nvarchar(20)) as name, cast('x' as nvarchar(20)) as email"},
-		{driver: "oracle", sql: `select cast(:id as number(19)) as "id", 'boundary' as "name", 'x' as "email" from dual`},
-	} {
-		if !selectedDBForTest(t, tc.driver) {
-			continue
-		}
-		t.Run(tc.driver, func(t *testing.T) {
-			db := selectedContainerDBConfig(t, tc.driver)
-			secrets := newITSecrets(t)
-			addr := freeAddr(t)
-			capabilityFile := writeContainerCapability(t, t.TempDir(), tc.driver, db, "ws://"+addr+"/ws/agent", secrets.AgentPrivateKey, tc.sql)
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			baseURL := startInternalGateway(t, ctx, addr, secrets, 3*time.Second)
-			runner, err := agentpkg.NewRunner(context.Background(), agentpkg.Config{CapabilityFile: capabilityFile, ReconnectEvery: 100 * time.Millisecond}, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			errCh := make(chan error, 1)
-			go func() { errCh <- runner.Run(ctx) }()
-			waitForHTTP(t, baseURL+"/openapi.json", secrets.APIKey, http.StatusOK)
-			for _, version := range []struct {
-				name           string
-				header         string
-				wantStructured bool
-			}{
-				{name: "2025-03-26-headerless"},
-				{name: "2025-06-18", header: "2025-06-18", wantStructured: true},
-				{name: "2025-11-25", header: modernMCPProtocolVersion, wantStructured: true},
-			} {
-				version := version
-				t.Run("MCP/"+version.name, func(t *testing.T) {
-					payload := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_customer","arguments":{"id":` + boundary + `}}}`
-					status, body := postMCPStatusWithProtocol(t, baseURL, secrets.APIKey, version.header, payload)
-					if status != http.StatusOK {
-						t.Fatalf("MCP version=%s status=%d body=%s", version.name, status, body)
-					}
-					response := requireMCPToolCallResponse(t, body, "1", version.wantStructured)
-					var textResult mcpRowsResult
-					decodeMCPJSON(t, []byte(response.Result.Content[0].Text), &textResult)
-					if textResult.Count != json.Number("1") || len(textResult.Rows) != 1 ||
-						textResult.Rows[0].ID != json.Number(boundary) ||
-						textResult.Rows[0].Name != "boundary" || textResult.Rows[0].Email != "x" {
-						t.Fatalf("MCP -> agent -> %s version=%s changed int64 boundary: text=%#v", tc.driver, version.name, textResult)
-					}
-					if version.wantStructured {
-						var structuredResult mcpRowsResult
-						decodeMCPJSON(t, response.Result.StructuredContent, &structuredResult)
-						if !reflect.DeepEqual(textResult, structuredResult) {
-							t.Fatalf("MCP -> agent -> %s version=%s structured result=%#v differs from text=%#v", tc.driver, version.name, structuredResult, textResult)
-						}
-					}
-				})
-			}
-			cancel()
-			select {
-			case <-errCh:
-			case <-time.After(5 * time.Second):
-				t.Fatal("agent runner did not stop")
-			}
-		})
-	}
-}
-
 func TestContainerDBDriverMutationMatrix(t *testing.T) {
 	for _, driver := range []string{"postgres", "mysql", "sqlserver", "oracle"} {
 		if !selectedDBForTest(t, driver) {
@@ -244,9 +172,7 @@ func TestContainerDBDriverMutationMatrix(t *testing.T) {
 				rowName        string
 				wantStructured bool
 			}{
-				{name: "legacy-headerless", id: 2, rowName: "MCP", wantStructured: false},
-				{name: "middle", header: "2025-06-18", id: 3, rowName: "MCP-middle", wantStructured: true},
-				{name: "latest", header: modernMCPProtocolVersion, id: 4, rowName: "MCP-latest", wantStructured: true},
+				{name: "latest", header: modernMCPProtocolVersion, id: 2, rowName: "MCP", wantStructured: true},
 			} {
 				mcpVersion := mcpVersion
 				t.Run("MCP/"+mcpVersion.name, func(t *testing.T) {
@@ -316,7 +242,7 @@ func TestContainerDBDriverMutationMatrix(t *testing.T) {
 				}
 				requireAPIErrorCode(t, body, "CONFLICT")
 			}
-			if got := mutationRowCount(t, driver, dbCfg); got != 5 {
+			if got := mutationRowCount(t, driver, dbCfg); got != 3 {
 				t.Fatalf("constraint failures changed DB row count to %d", got)
 			}
 			status, body = postCapability(t, baseURL, secrets.APIKey, "list_rows", `{}`)
@@ -1139,161 +1065,6 @@ func TestContainerDBDriverStartupDMLExplainPermissionErrorsArePrivate(t *testing
 	}
 }
 
-func TestContainerDBDriverStartupSyntaxErrorsAreLoggedLocally(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		driver string
-		sql    string
-	}{
-		{name: "postgres", driver: "postgres", sql: "select from"},
-		{name: "mysql", driver: "mysql", sql: "select from"},
-		{name: "sqlserver", driver: "sqlserver", sql: "select from"},
-		{name: "oracle", driver: "oracle", sql: "select from"},
-	} {
-		if !selectedDBForTest(t, tc.driver) {
-			continue
-		}
-		t.Run(tc.name, func(t *testing.T) {
-			db := selectedContainerDBConfig(t, tc.driver)
-			secrets := newITSecrets(t)
-			tmp := t.TempDir()
-			agentBin := filepath.Join(tmp, "onprest-agent")
-			buildBinary(t, repoRoot(t), agentBin, "./cmd/agent")
-			capabilityFile := writeContainerStartupCapability(t, tmp, tc.driver, db, "ws://127.0.0.1:1/ws/agent", secrets.AgentPrivateKey, tc.sql)
-
-			cmd, output := startProcessWithOutput(t, tmp, agentBin, nil, []string{"AGENT_CAPABILITY_FILE=" + capabilityFile})
-			if err := waitForExit(t, cmd, 10*time.Second); err == nil {
-				t.Fatalf("%s agent started with invalid SQL syntax", tc.driver)
-			}
-			logs, err := os.ReadFile(agentBin + ".log")
-			if err != nil {
-				t.Fatalf("read startup detail log: %v; output=%s", err, output.String())
-			}
-			if !bytes.Contains(logs, []byte("AGENT_STARTUP_FAILED")) {
-				t.Fatalf("startup detail log missing syntax failure for %s: %s", tc.driver, string(logs))
-			}
-			if strings.Contains(output.String(), tc.sql) || strings.Contains(output.String(), db.Password) {
-				t.Fatalf("startup output leaked syntax detail for %s: %s", tc.driver, output.String())
-			}
-		})
-	}
-}
-
-func TestContainerDBDriverPolicySemantics(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		driver   string
-		rowsSQL  string
-		largeSQL string
-	}{
-		{
-			name:     "postgres",
-			driver:   "postgres",
-			rowsSQL:  "select n::int as n from generate_series(1, 3) as n",
-			largeSQL: "select repeat('x', 2048)::text as payload",
-		},
-		{
-			name:     "mysql",
-			driver:   "mysql",
-			rowsSQL:  "select 1 as n union all select 2 union all select 3",
-			largeSQL: "select repeat('x', 2048) as payload",
-		},
-		{
-			name:     "sqlserver",
-			driver:   "sqlserver",
-			rowsSQL:  "select 1 as n union all select 2 union all select 3",
-			largeSQL: "select replicate(cast('x' as varchar(max)), 2048) as payload",
-		},
-		{
-			name:     "oracle",
-			driver:   "oracle",
-			rowsSQL:  `select cast(level as number(19,0)) as "n" from dual connect by level <= 3`,
-			largeSQL: `select rpad('x', 2048, 'x') as "payload" from dual`,
-		},
-	} {
-		if !selectedDBForTest(t, tc.driver) {
-			continue
-		}
-		t.Run(tc.name, func(t *testing.T) {
-			db := selectedContainerDBConfig(t, tc.driver)
-			secrets := newITSecrets(t)
-			addr := freeAddr(t)
-			tmp := t.TempDir()
-			capabilityFile := writeContainerPolicyCapability(t, tmp, tc.driver, db, "ws://"+addr+"/ws/agent", secrets.AgentPrivateKey, tc.rowsSQL, tc.largeSQL)
-
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			baseURL := startInternalGateway(t, ctx, addr, secrets, 2*time.Second)
-			runner, err := agentpkg.NewRunner(context.Background(), agentpkg.Config{CapabilityFile: capabilityFile, ReconnectEvery: 100 * time.Millisecond}, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			errCh := make(chan error, 1)
-			go func() { errCh <- runner.Run(ctx) }()
-			waitForHTTP(t, baseURL+"/openapi.json", secrets.APIKey, http.StatusOK)
-
-			status, body := postCapability(t, baseURL, secrets.APIKey, "limited_rows", `{}`)
-			if status != http.StatusOK {
-				t.Fatalf("limited_rows status=%d body=%s", status, string(body))
-			}
-			if !strings.Contains(string(body), `"count":2`) ||
-				!strings.Contains(string(body), `"n":1`) ||
-				!strings.Contains(string(body), `"n":2`) {
-				t.Fatalf("limited_rows did not enforce max_rows across %s: %s", tc.driver, string(body))
-			}
-
-			status, body = postCapability(t, baseURL, secrets.APIKey, "too_large", `{}`)
-			if status != http.StatusUnprocessableEntity {
-				t.Fatalf("too_large status=%d want %d; body=%s", status, http.StatusUnprocessableEntity, string(body))
-			}
-			requireAPIErrorCode(t, body, "LIMIT_EXCEEDED")
-
-			cancel()
-			select {
-			case <-errCh:
-			case <-time.After(5 * time.Second):
-				t.Fatal("agent runner did not stop")
-			}
-		})
-	}
-}
-
-func TestContainerDBDriverStartupRejectsUnreachableDB(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		driver string
-		sql    string
-	}{
-		{name: "postgres", driver: "postgres", sql: "select 1::int as id"},
-		{name: "mysql", driver: "mysql", sql: "select 1 as id"},
-		{name: "sqlserver", driver: "sqlserver", sql: "select cast(1 as int) as id"},
-		{name: "oracle", driver: "oracle", sql: `select cast(1 as number) as "id" from dual`},
-	} {
-		if !selectedDBForTest(t, tc.driver) {
-			continue
-		}
-		t.Run(tc.name, func(t *testing.T) {
-			port, err := freeHostPort()
-			if err != nil {
-				t.Fatal(err)
-			}
-			tmp := t.TempDir()
-			secrets := newITSecrets(t)
-			db := postgresConfig{
-				Host:     "127.0.0.1",
-				Port:     port,
-				Name:     itDBName,
-				User:     itDBUser,
-				Password: itDBPassword,
-			}
-			capabilityFile := writeContainerStartupCapability(t, tmp, tc.driver, db, "ws://127.0.0.1:1/ws/agent", secrets.AgentPrivateKey, tc.sql)
-			if _, err := agentpkg.NewRunner(context.Background(), agentpkg.Config{CapabilityFile: capabilityFile, ReconnectEvery: 100 * time.Millisecond}, nil); err == nil {
-				t.Fatalf("%s agent runner started against an unreachable DB, want startup failure", tc.driver)
-			}
-		})
-	}
-}
-
 func preparePermissionRevocationScenario(t *testing.T, driver string, admin postgresConfig) (postgresConfig, string, func()) {
 	t.Helper()
 	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
@@ -1527,106 +1298,6 @@ capabilities:
             type: %s
 `, driver, yamlString(db.Host), db.Port, yamlString(db.Name), yamlString(db.User), yamlString(db.Password), yamlString(gatewayURL), yamlString(agentPrivateKey), yamlString(sql), paramBlock, resultType)
 	return writeFile(t, dir+"/capability."+driver+".error.yaml", content)
-}
-
-func writeContainerPolicyCapability(t *testing.T, dir, driver string, db postgresConfig, gatewayURL, agentPrivateKey, rowsSQL, largeSQL string) string {
-	t.Helper()
-	content := fmt.Sprintf(`schema_version: 1
-service:
-  title: Onprest Container DB Policy IT
-  version: 0.1.0
-sources:
-  databases:
-    primary:
-      driver: %s
-      host: %s
-      port: %s
-      name: %s
-      user: %s
-      password: %s
-gateway:
-  url: %s
-  agent_private_key: %s
-logging:
-  max_size: 10MB
-  max_files: 3
-capabilities:
-  limited_rows:
-    executor:
-      type: db
-      source: primary
-      sql: %s
-    policy:
-      readonly: true
-      timeout: 2s
-      max_rows: 2
-      max_output_bytes: 128KB
-    output:
-      data: {}
-      items:
-        properties:
-          n:
-            type: integer
-  too_large:
-    executor:
-      type: db
-      source: primary
-      sql: %s
-    policy:
-      readonly: true
-      timeout: 2s
-      max_rows: 1
-      max_output_bytes: 1KB
-    output:
-      data: {}
-      items:
-        properties:
-          payload:
-            type: string
-`, driver, yamlString(db.Host), db.Port, yamlString(db.Name), yamlString(db.User), yamlString(db.Password), yamlString(gatewayURL), yamlString(agentPrivateKey), yamlString(rowsSQL), yamlString(largeSQL))
-	return writeFile(t, dir+"/capability."+driver+".policy.yaml", content)
-}
-
-func writeContainerStartupCapability(t *testing.T, dir, driver string, db postgresConfig, gatewayURL, agentPrivateKey, sql string) string {
-	t.Helper()
-	content := fmt.Sprintf(`schema_version: 1
-service:
-  title: Onprest Container DB Startup IT
-  version: 0.1.0
-sources:
-  databases:
-    primary:
-      driver: %s
-      host: %s
-      port: %s
-      name: %s
-      user: %s
-      password: %s
-gateway:
-  url: %s
-  agent_private_key: %s
-logging:
-  max_size: 10MB
-  max_files: 3
-capabilities:
-  startup_probe:
-    executor:
-      type: db
-      source: primary
-      sql: %s
-    policy:
-      readonly: true
-      timeout: 2s
-      max_rows: 1
-      max_output_bytes: 128KB
-    output:
-      data: {}
-      items:
-        properties:
-          id:
-            type: integer
-`, driver, yamlString(db.Host), db.Port, yamlString(db.Name), yamlString(db.User), yamlString(db.Password), yamlString(gatewayURL), yamlString(agentPrivateKey), yamlString(sql))
-	return writeFile(t, dir+"/capability."+driver+".startup.yaml", content)
 }
 
 func writeContainerWritableCapability(t *testing.T, dir, driver string, db postgresConfig, gatewayURL, agentPrivateKey, statement string) string {

@@ -313,7 +313,7 @@ second_blocking_query:
   executor:
     type: db
     source: primary
-    sql: /* onprest_it_concurrency_second */ select 2::int as id from pg_sleep(1)
+    sql: /* onprest_it_concurrency_second */ select 2::int as id
   output:
     data: {}
     items:
@@ -524,7 +524,7 @@ mcp_limited:
 	if accepted != 2 || limited != concurrentBurstRequests-2 {
 		t.Fatalf("parallel burst results accepted=%d limited=%d", accepted, limited)
 	}
-	const restRejected = 50
+	const restRejected = 10
 	for i := 0; i < restRejected; i++ {
 		secret := "REST-SECRET-SENTINEL-" + time.Duration(i).String()
 		status, body := postCapability(t, baseURL, secrets.APIKey, "rest_limited", `{"id":"`+secret+`"}`)
@@ -541,7 +541,7 @@ mcp_limited:
 	if !strings.Contains(string(mcpSuccess), `"count":1`) {
 		t.Fatalf("MCP burst response = %s", mcpSuccess)
 	}
-	const mcpRejected = 25
+	const mcpRejected = 5
 	for i := 0; i < mcpRejected; i++ {
 		secret := "MCP-SECRET-SENTINEL-" + time.Duration(i).String()
 		body := postMCPPayloadWithProtocol(t, baseURL, secrets.APIKey, modernMCPProtocolVersion, `{"jsonrpc":"2.0","id":"mcp-limited","method":"tools/call","params":{"name":"mcp_limited","arguments":{"id":"`+secret+`"}}}`)

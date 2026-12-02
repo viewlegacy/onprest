@@ -16,13 +16,21 @@ Set `VERSION=x.y.z` to embed a version; otherwise the binaries report `dev`. Bui
 ## Test
 
 ```sh
+make check   # what pull-request CI runs for your change; needs Docker
+```
+
+Run `make check` before opening a pull request. It compares your branch, including uncommitted and untracked files, with `origin/main` and runs `go vet`, the unit tests, the PostgreSQL integration tests, the Quick Start smoke test, and each CI group below that your change triggers. `make check-all` runs every group that can run locally.
+
+While iterating:
+
+```sh
 make test   # unit tests: go test -timeout 60m ./...
 make vet
 gofmt -w cmd internal
 make test-it   # integration tests against PostgreSQL
 ```
 
-Unit tests need no database or Docker. Keep the 60-minute timeout when you run `go test` directly; the Wasm worker tests alone take longer than the default 10 minutes.
+Unit tests need no database or Docker.
 
 Integration tests start real databases with Testcontainers. To target another database:
 
@@ -30,18 +38,7 @@ Integration tests start real databases with Testcontainers. To target another da
 go test -tags=integration ./it/... -args -onprest-it-db=mysql   # postgres, mysql, sqlserver, oracle, or all
 ```
 
-Also run the suite that matches what you changed:
-
-| You changed | Run |
-|---|---|
-| Database drivers, SQL handling, or mutations | `make test-it-all-db` (all four databases, up to 30 minutes) |
-| Database TLS | `make test-it-database-tls` |
-| Handling of a database that drops mid-query | `make test-it-postgres-stability` |
-| Public OpenAPI or MCP schemas | `make test-it-postgres-ci` |
-| `Dockerfile`, Compose, or env-file handling | `make test-it-docker-ops` |
-| Dependencies | `make vulncheck` |
-
-`make test-it-release-gate` runs all of these together, as CI does. [`it/README.md`](it/README.md) describes each suite in detail.
+[`it/README.md`](it/README.md) describes each suite.
 
 By default, container-backed tests are skipped when Docker is unavailable. Set `ONPREST_IT_REQUIRE_CONTAINERS=1` to make that a failure, as CI does. After an interrupted run, remove leftover containers listed by `docker ps -a --filter label=org.testcontainers=true`.
 
@@ -55,19 +52,26 @@ Include:
 - Security impact
 - Test coverage or manual verification
 
-Pull requests to `main` run these checks:
+## CI
 
-| Check | Runs |
+| Event | Runs |
 |---|---|
-| `release-gate / ci / *` | `go test ./...` and `go vet ./...` |
-| `release-gate / package-candidate` | Builds the release archives, scans the binaries for vulnerabilities, and verifies checksums |
-| `release-gate / integration-linux` | `make test-it-release-gate` with the binaries extracted from the Linux amd64 archive |
-| `release-gate / native-tests` | The agent's OS-dependent tests on Linux arm64, macOS, and Windows |
-| `service-lifecycle / *` | Installs, starts, stops, and removes the agent under systemd, launchd, and Windows Service |
-| `release-gate / docs` | Builds the documentation site |
-| `release-gate / checks` | Requires every job above to succeed |
+| Pull request | The required checks, plus each group whose files the change touches |
+| Push to `main` | The required checks; `release-ready` records the result |
+| Weekly schedule and manual runs | The required checks, every group, and `TestPostgresDBUnreachableDuringQuery` five times |
 
-A pull request that changes only documentation runs only `docs`. A skipped test fails `integration-linux` and `native-tests`.
+The required checks are `ci / *` (vet, unit, and SDK tests), `package-linux` (Linux amd64 and Quick Start archives), `integration-linux` (PostgreSQL integration tests and the Quick Start smoke test against those archives; unit and integration tests validate public schemas with the pinned Node/Ajv validator), and `docs` when `docs/` changes. `checks` requires every selected job to succeed. A pull request that changes only documentation runs only `docs`.
+
+| Group | Runs | Triggered by changes to |
+|---|---|---|
+| `db_matrix` | MySQL, SQL Server, and Oracle integration tests | agent database, SQL, and executor code, `internal/sqlsyntax/`, `it/db_*`, `it/mutation_reconciliation*`, `it/transaction_*` |
+| `db_tls` | Real-database TLS tests | `internal/agent/database*`, `internal/agent/capability.go`, `it/db_tls_*`, `it/db_containers*` |
+| `docker` | Docker image and Compose tests | `Dockerfile`, `.dockerignore`, `docker-compose.yml`, `examples/*compose*`, `examples/gateway.env`, `it/docker_*` |
+| `native` | `native-tests` on Linux arm64, macOS, and Windows | agent filesystem, artifact, provider, host-service, Wasm runtime, file, logging, code CLI, and validation code, `cmd/agent/`, OS-specific `*_windows.go`, `*_darwin.go`, `*_linux.go`, `*_unix.go`, `*_other.go` |
+| `service` | `service-lifecycle` under systemd, launchd, and Windows Service | `internal/agent/service*`, `cmd/agent/`, `scripts/*service*` |
+| `package_all` | `package-candidate`: all release archives, vulnerability scan, and verification | release scripts, `Makefile`, `release/`, `internal/releaseverify/`, `internal/buildinfo/`, and whenever `service` runs |
+
+Changes to `go.mod`, `go.sum`, `.github/`, or `scripts/ci_*` run every group. [`scripts/ci_changes.py`](scripts/ci_changes.py) holds the exact patterns. A skipped test fails `integration-linux` and `native-tests`.
 
 ## Releases
 

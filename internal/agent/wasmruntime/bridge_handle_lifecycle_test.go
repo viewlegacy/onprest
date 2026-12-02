@@ -3,7 +3,6 @@ package wasmruntime
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -73,46 +72,94 @@ func directOpenBody(t *testing.T, s *session, path string, flags int) int64 {
 	json.Unmarshal(v["body_handle"], &id)
 	return id
 }
+
+// directSandbox applies the sandbox that bridgeSetup gives a real worker.
+func directSandbox(s *session, base string, on bool, access string) {
+	s.bridge.Sandbox = map[string]any{"enabled": on}
+	if on {
+		grants := []any{}
+		if access != "" {
+			grants = append(grants, map[string]any{"root": base, "access": access})
+		}
+		s.bridge.Sandbox["permissions"] = map[string]any{"filesystem": grants, "http": []any{}, "environment": []string{}}
+	}
+}
+
+// directStep performs one fixture "bridge" step in-process. code is 1 when
+// the call was admitted, otherwise the host's negative code.
+func directStep(t *testing.T, s *session, method string, args map[string]any, data []byte, read bool) (code int32, control map[string]json.RawMessage, body []byte, bodyCode int32) {
+	t.Helper()
+	b, _ := json.Marshal(map[string]any{"method": method, "args": args})
+	id, c := s.call(b)
+	if c != 0 {
+		return c, nil, nil, 0
+	}
+	var raw []byte
+	for {
+		chunk, n := s.read(id, Chunk)
+		if n < 0 {
+			t.Fatal(n)
+		}
+		raw = append(raw, chunk...)
+		if n == 0 {
+			break
+		}
+	}
+	s.close(id)
+	control = map[string]json.RawMessage{}
+	if e := json.Unmarshal(raw, &control); e != nil {
+		t.Fatal(e)
+	}
+	control["raw"] = raw
+	var h int64
+	if json.Unmarshal(control["body_handle"], &h) != nil || h == 0 {
+		return 1, control, nil, 0
+	}
+	for read {
+		chunk, n := s.read(h, Chunk)
+		if n <= 0 {
+			bodyCode = n
+			break
+		}
+		body = append(body, chunk...)
+	}
+	for !read && len(data) > 0 {
+		n := s.write(h, data[:min(len(data), Chunk)])
+		if n <= 0 {
+			bodyCode = n
+			break
+		}
+		data = data[n:]
+	}
+	s.close(h)
+	return 1, control, body, bodyCode
+}
 func TestWasmReadDirEntryInfoBudget(t *testing.T) {
+	t.Parallel()
 	for _, on := range []bool{false, true} {
 		for count := 0; count <= 2; count++ {
-			t.Run(string(rune('0'+count))+map[bool]string{false: "off", true: "on"}[on], func(t *testing.T) {
-				r, m, c, base := bridgeSetup(t, on, "read_write")
+			for _, delta := range []int64{-1, 0, 1} {
+				l := DefaultLimits()
+				l.FileOperations = int64(1+count) + delta
+				if l.FileOperations < 1 {
+					continue
+				}
+				s, base := directSession(t, l)
+				directSandbox(s, base, on, "read_write")
 				for i := 0; i < count; i++ {
 					os.WriteFile(filepath.Join(base, string(rune('a'+i))), []byte("x"), 0600)
 				}
-				for _, delta := range []int64{-1, 0, 1} {
-					l := DefaultLimits()
-					l.FileOperations = int64(1+count) + delta
-					if l.FileOperations < 1 {
-						continue
-					}
-					row := entries(bridgeRun(t, r, m, c, map[string]any{"scenario": "bridge", "steps": []any{step("files.read_dir", map[string]any{"path": "."}, nil, true)}}, l))[0].(map[string]any)
-					code := row["control"].(map[string]any)["error"].(int64)
-					body, _ := base64.StdEncoding.DecodeString(row["data"].(string))
-					want := count
-					if delta < 0 {
-						want--
-					}
-					if len(bytes.Split(bytes.TrimSpace(body), []byte("\n"))) != max(1, want) || (len(body) == 0) != (want == 0) || (code == 4) != (delta < 0) {
-						t.Fatal(delta, row, string(body))
-					}
-					// Raw Go descriptor stat and deferred preopen acquisition are separate
-					// operations from ReadDir and each Info.
-					l.FileOperations += 2
-					if count == 0 {
-						l.FileOperations++
-					}
-					raw := bridgeRun(t, r, m, c, map[string]any{"scenario": "raw_readdir", "path": filesystem.WASIPath(base)}, l).(map[string]any)
-					rawWant := count
-					if delta < 0 {
-						rawWant = 0
-					}
-					if len(raw["names"].([]any)) != rawWant || (raw["error"] != "") != (delta < 0) {
-						t.Fatal(delta, raw)
-					}
+				_, control, body, _ := directStep(t, s, "files.read_dir", map[string]any{"path": "."}, nil, true)
+				var code int64
+				json.Unmarshal(control["error"], &code)
+				want := count
+				if delta < 0 {
+					want--
 				}
-			})
+				if len(bytes.Split(bytes.TrimSpace(body), []byte("\n"))) != max(1, want) || (len(body) == 0) != (want == 0) || (code == 4) != (delta < 0) {
+					t.Fatal(on, count, delta, code, string(body))
+				}
+			}
 		}
 	}
 	// A dangling link is described from its own metadata, without being opened,
@@ -132,7 +179,29 @@ func TestWasmReadDirEntryInfoBudget(t *testing.T) {
 		t.Fatal(code, s.operations)
 	}
 }
+func TestWasmRawReadDirFileOperationsBudget(t *testing.T) {
+	t.Parallel()
+	for _, on := range []bool{false, true} {
+		r, m, c, base := bridgeSetup(t, on, "read_write")
+		for _, name := range []string{"a", "b"} {
+			os.WriteFile(filepath.Join(base, name), []byte("x"), 0600)
+		}
+		for _, delta := range []int64{-1, 0} {
+			l := DefaultLimits()
+			l.FileOperations = 5 + delta
+			raw := bridgeRun(t, r, m, c, map[string]any{"scenario": "raw_readdir", "path": filesystem.WASIPath(base)}, l).(map[string]any)
+			want := 2
+			if delta < 0 {
+				want = 0
+			}
+			if len(raw["names"].([]any)) != want || (raw["error"] != "") != (delta < 0) {
+				t.Fatal(on, delta, raw)
+			}
+		}
+	}
+}
 func TestWasmTruncateRefundAndBoundaries(t *testing.T) {
+	t.Parallel()
 	l := DefaultLimits()
 	l.WriteBytes = 4
 	l.TotalWriteBytes = 4
@@ -183,54 +252,42 @@ func TestWasmTruncateRefundAndBoundaries(t *testing.T) {
 	s.close(good)
 }
 func TestWasmEOFCurrentSizeAndSeekABI(t *testing.T) {
-	for _, on := range []bool{false, true} {
-		t.Run(map[bool]string{false: "off", true: "on"}[on], func(t *testing.T) {
-			r, m, c, base := bridgeSetup(t, on, "read_write")
-			path := filepath.Join(base, "x")
-			for _, size := range []int{0, 1, 2} {
-				os.WriteFile(path, []byte("a"), 0600)
-				l := DefaultLimits()
-				l.ReadBytes = 1
-				l.TotalReadBytes = 1
-				v := bridgeRun(t, r, m, c, map[string]any{"scenario": "eof_size", "path": "x", "size": size}, l).(map[string]any)
-				want := int64(0)
-				if size > 1 {
-					want = -4
-				}
-				if v["first"] != int64(1) || v["next"] != want {
-					t.Fatal(size, v)
-				}
-				os.WriteFile(path, []byte("a"), 0600)
-				raw := bridgeRun(t, r, m, c, map[string]any{"scenario": "raw_eof", "path": filesystem.WASIPath(path), "size": size}, l).(map[string]any)
-				if raw["first"] != int64(1) || raw["next"] != int64(0) || raw["error"] != (size > 1) {
-					t.Fatal(size, raw)
-				}
-			}
-			os.WriteFile(path, []byte("abcd"), 0600)
-			v := bridgeRun(t, r, m, c, map[string]any{"scenario": "seek_abi", "path": "x"}, DefaultLimits()).(map[string]any)
-			for i, n := range v["abi"].([]any) {
-				want := int64(0)
-				if i < 3 {
-					want = -1
-				}
-				if n != want {
-					t.Fatal(v)
-				}
-			}
-			for i, n := range v["raw"].([]any) {
-				want := int64(0)
-				if i < 2 {
-					want = 28
-				}
-				if n != want {
-					t.Fatal(v)
-				}
-			}
-			body, _ := os.ReadFile(path)
-			if string(body) != "abcd" {
-				t.Fatal(string(body))
-			}
-		})
+	t.Parallel()
+	r, m, c, base := bridgeSetup(t, true, "read_write")
+	path := filepath.Join(base, "x")
+	for _, size := range []int{1, 2} {
+		os.WriteFile(path, []byte("a"), 0600)
+		l := DefaultLimits()
+		l.ReadBytes = 1
+		l.TotalReadBytes = 1
+		raw := bridgeRun(t, r, m, c, map[string]any{"scenario": "raw_eof", "path": filesystem.WASIPath(path), "size": size}, l).(map[string]any)
+		if raw["first"] != int64(1) || raw["next"] != int64(0) || raw["error"] != (size > 1) {
+			t.Fatal(size, raw)
+		}
+	}
+	os.WriteFile(path, []byte("abcd"), 0600)
+	v := bridgeRun(t, r, m, c, map[string]any{"scenario": "seek_abi", "path": "x"}, DefaultLimits()).(map[string]any)
+	for i, n := range v["abi"].([]any) {
+		want := int64(0)
+		if i < 3 {
+			want = -1
+		}
+		if n != want {
+			t.Fatal(v)
+		}
+	}
+	for i, n := range v["raw"].([]any) {
+		want := int64(0)
+		if i < 2 {
+			want = 28
+		}
+		if n != want {
+			t.Fatal(v)
+		}
+	}
+	body, _ := os.ReadFile(path)
+	if string(body) != "abcd" {
+		t.Fatal(string(body))
 	}
 	for _, quota := range []int64{0, 1} {
 		for _, size := range []int64{0, 1, 2, 5} {
@@ -257,6 +314,7 @@ func TestWasmEOFCurrentSizeAndSeekABI(t *testing.T) {
 	}
 }
 func TestWasmHTTPAbortOwnsAllHandles(t *testing.T) {
+	t.Parallel()
 	var sent atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		sent.Add(1)
@@ -309,35 +367,31 @@ func TestWasmHTTPAbortOwnsAllHandles(t *testing.T) {
 	}
 }
 func TestWasmCommitAckRequiredForPublication(t *testing.T) {
-	for handles := 1; handles <= 5; handles++ {
-		t.Run(string(rune('0'+handles)), func(t *testing.T) {
-			r, m, c, _ := bridgeSetup(t, false, "")
-			l := DefaultLimits()
-			l.Handles = handles
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			count := 0
-			_, e := r.ExecutePublication(ctx, m, map[string]any{"scenario": "commit_ack", "size": max(0, handles-1)}, c, l, func(v contract.ProviderResult) (*contract.PreparedOutput, error) {
-				count++
-				return contract.ProcessOutput(context.Background(), c, v, r.Store.Scratch())
-			})
-			if e == nil || count != 0 {
-				t.Fatal(e, count)
-			}
-			if handles >= 3 {
-				out, e := r.ExecutePublication(ctx, m, map[string]any{"scenario": "commit_ack", "size": handles - 2}, c, l, func(v contract.ProviderResult) (*contract.PreparedOutput, error) {
-					count++
-					return contract.ProcessOutput(context.Background(), c, v, r.Store.Scratch())
-				})
-				if e != nil || count != 1 {
-					t.Fatal(e, count)
-				}
-				out.Close()
-			}
-		})
+	t.Parallel()
+	r, m, c, _ := bridgeSetup(t, false, "")
+	l := DefaultLimits()
+	l.Handles = 3
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	count := 0
+	publish := func(v contract.ProviderResult) (*contract.PreparedOutput, error) {
+		count++
+		return contract.ProcessOutput(context.Background(), c, v, r.Store.Scratch())
 	}
+	// The fixture holds ACK controls until result.commit cannot allocate.
+	_, e := r.ExecutePublication(ctx, m, map[string]any{"scenario": "commit_ack", "size": 2}, c, l, publish)
+	if count != 0 {
+		t.Fatal(e, count)
+	}
+	errorCode(t, e, "LIMIT_EXCEEDED")
+	out, e := r.ExecutePublication(ctx, m, map[string]any{"scenario": "commit_ack", "size": 1}, c, l, publish)
+	if e != nil || count != 1 {
+		t.Fatal(e, count)
+	}
+	out.Close()
 }
 func TestWasmRawCloseLifetime(t *testing.T) {
+	t.Parallel()
 	s, base := directSession(t, DefaultLimits())
 	os.Mkdir(filepath.Join(base, "d"), 0700)
 	os.WriteFile(filepath.Join(base, "d", "x"), []byte("x"), 0600)
@@ -410,6 +464,7 @@ func TestWasmRawCloseLifetime(t *testing.T) {
 }
 
 func TestWasmCommitAckStateAndReadClose(t *testing.T) {
+	t.Parallel()
 	for _, full := range []bool{false, true} {
 		l := DefaultLimits()
 		l.Handles = 3

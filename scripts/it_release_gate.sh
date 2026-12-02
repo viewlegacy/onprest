@@ -80,27 +80,29 @@ assert_prebuilt_distribution
 assert_docker_available
 
 # Each named partition runs once. The only repeated case is DB interruption.
-# No untagged/schema-tagged unit reruns: ci.yml owns the tagged unit suite.
+# No untagged/schema-tagged unit reruns: ci.yml owns the unit suite.
+it_tags=integration
+if [[ "${ONPREST_IT_SCHEMA_VALIDATOR:-0}" == 1 ]]; then it_tags=integration,schema_validator; fi
+tls_tests='^Test(PostgresTLS|MySQLTLS|SQLServerTLS|OracleTLS)'
 run_suite() {
   local suite="$1"
   local args=()
   case "$suite" in
-    postgres-[1-4])
-      args=(-package=./it -tags=integration,schema_validator
-        -exclude='^Test(ContainerDBDriver|Docker|MySQL|SQLServerTLS|OracleTLS|PostgresTLS|PostgresDBUnreachableDuringQuery)'
-        -shard="${suite#postgres-}" -shards=4 -- -args -onprest-it-db=postgres)
-      ;;
-    db-postgres)
-      args=(-package=./it -tags=integration,schema_validator -include='^Test(ContainerDBDriver|PostgresTLS)' -- -args -onprest-it-db=postgres)
+    postgres-[1-3])
+      args=(-package=./it -tags="$it_tags" -exclude='^Test(Docker|MySQL|SQLServerTLS|OracleTLS|PostgresTLS)'
+        -shard="${suite#postgres-}" -shards=3 -- -args -onprest-it-db=postgres)
       ;;
     db-mysql)
-      args=(-package=./it -tags=integration,schema_validator -include='^Test(ContainerDBDriver|MySQL)' -- -args -onprest-it-db=mysql)
+      args=(-package=./it -tags="$it_tags" -include='^Test(ContainerDBDriver|MySQL)' -exclude="$tls_tests" -- -args -onprest-it-db=mysql)
       ;;
     db-sqlserver)
-      args=(-package=./it -tags=integration,schema_validator -include='^Test(ContainerDBDriver|SQLServerTLS)' -- -args -onprest-it-db=sqlserver)
+      args=(-package=./it -tags="$it_tags" -include='^TestContainerDBDriver' -- -args -onprest-it-db=sqlserver)
       ;;
     db-oracle)
-      args=(-package=./it -tags=integration,schema_validator -include='^Test(ContainerDBDriver|OracleTLS)' -- -args -onprest-it-db=oracle)
+      args=(-package=./it -tags="$it_tags" -include='^TestContainerDBDriver' -- -args -onprest-it-db=oracle)
+      ;;
+    db-tls)
+      args=(-package=./it -tags="$it_tags" -include="$tls_tests" -- -args -onprest-it-db=all)
       ;;
     docker)
       export ONPREST_IT_DOCKER=1 ONPREST_IT_DOCKER_COMPOSE=1
@@ -123,9 +125,10 @@ run_suite() {
 
 suite="${1:-all}"
 if [[ "$suite" == all ]]; then
-  # Maintainer convenience only; ordinary local development runs affected tests.
+  # Maintainer convenience only; ordinary local development runs make check.
   npm ci --ignore-scripts --no-audit --no-fund --prefix internal/contract/testdata/schema-validator
-  for part in postgres-{1..4} db-postgres db-mysql db-sqlserver db-oracle docker stability; do
+  it_tags=integration,schema_validator
+  for part in postgres-{1..3} db-mysql db-sqlserver db-oracle db-tls docker stability; do
     run_suite "$part"
   done
   if [[ -n "${ONPREST_IT_GATEWAY_BINARY:-}" ]]; then run_suite quickstart; fi

@@ -9,3 +9,13 @@ ONPREST_RELEASE_TARGETS=(
 	"darwin/arm64"
 	"windows/amd64"
 )
+
+if [[ -n ${RELEASE_TARGETS:-} ]]; then
+	for target in $RELEASE_TARGETS; do
+		if [[ " ${ONPREST_RELEASE_TARGETS[*]} " != *" $target "* ]]; then
+			echo "unknown release target: $target" >&2
+			exit 1
+		fi
+	done
+	read -r -a ONPREST_RELEASE_TARGETS <<<"$RELEASE_TARGETS"
+fi

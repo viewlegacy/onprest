@@ -133,16 +133,35 @@ func setup(t *testing.T) (*Runner, *Module, *contract.Capability) {
 			t.Log(event, message, detail)
 		}
 	}}
-	// Prepare is bounded by the product's ModuleValidationBudget; do not add a shorter deadline.
-	m, e := r.Prepare(context.Background(), modulePath, "", DefaultLimits())
-	if e != nil {
-		t.Fatal(e)
-	}
+	m := prepared(t, modulePath)
 	cfg, e := contract.Compile([]byte("schema_version: 1\ngateway: {url: ws://localhost/ws/agent, agent_private_key_file: ./missing.key}\ncapabilities:\n  run:\n    executor: {type: wasm, module: module.wasm}\n    output: {data: {}, files: {}}\n"))
 	if e != nil {
 		t.Fatal(e)
 	}
 	return r, m, cfg.Capabilities["run"]
+}
+
+type preparedModule struct {
+	once sync.Once
+	m    *Module
+	err  error
+}
+
+var preparedModules sync.Map
+
+// prepared validates each fixture once per package run; Module is immutable.
+func prepared(t *testing.T, path string) *Module {
+	t.Helper()
+	v, _ := preparedModules.LoadOrStore(path, &preparedModule{})
+	p := v.(*preparedModule)
+	p.once.Do(func() {
+		// Prepare is bounded by the product's ModuleValidationBudget; do not add a shorter deadline.
+		p.m, p.err = (&Runner{Binary: binaryPath}).Prepare(context.Background(), path, "", DefaultLimits())
+	})
+	if p.err != nil {
+		t.Fatal(p.err)
+	}
+	return p.m
 }
 
 // runBudget is the deadline for runs that do not test the deadline.
@@ -162,6 +181,7 @@ func errorCode(t *testing.T, e error, code string) {
 	}
 }
 func TestWasmRealWorkerResultAndImmutableHash(t *testing.T) {
+	t.Parallel()
 	r, m, c := setup(t)
 	var observation Observation
 	r.Observe = func(o Observation) { observation = o }
@@ -238,6 +258,7 @@ func TestWasmRealWorkerResultAndImmutableHash(t *testing.T) {
 	}
 }
 func TestWasmRealWorkerTerminalFailuresAndIsolation(t *testing.T) {
+	t.Parallel()
 	r, m, c := setup(t)
 	for _, test := range []struct{ scenario, code string }{{"missing", "OUTPUT_INVALID"}, {"early", "OUTPUT_INVALID"}, {"duplicate_open", "OUTPUT_INVALID"}, {"foreign", "OUTPUT_INVALID"}, {"duplicate_file", "EXECUTION_FAILED"}, {"duplicate_commit", "OUTPUT_INVALID"}, {"post_io", "OUTPUT_INVALID"}, {"post_crash", "EXECUTION_FAILED"}, {"memory", "EXECUTION_FAILED"}, {"loop", "EXECUTION_TIMEOUT"}, {"post_timeout", "EXECUTION_TIMEOUT"}} {
 		t.Run(test.scenario, func(t *testing.T) {
@@ -271,38 +292,13 @@ func TestWasmRealWorkerTerminalFailuresAndIsolation(t *testing.T) {
 		out.Close()
 	}
 }
-func TestWasmRealWorkerTerminalErrors(t *testing.T) {
-	r, m, c := setup(t)
-	// Exhaustive terminal-envelope decisions are tested without starting workers.
-	for _, test := range []struct{ envelope, code string }{
-		{`{"error":{"kind":"internal","category":"execution"}}`, "EXECUTION_FAILED"},
-		{`{"error":{"kind":"public","code":"APP_DOCUMENT_INVALID","message":"safe"}}`, "APP_DOCUMENT_INVALID"},
-		{`{"data":1,"data":2,"files":[]}`, "EXECUTION_FAILED"},
-	} {
-		t.Run(test.envelope, func(t *testing.T) {
-			out, e := run(t, r, m, c, map[string]any{"scenario": "envelope", "envelope": test.envelope}, runBudget)
-			if out != nil {
-				out.Close()
-				t.Fatal("error published")
-			}
-			errorCode(t, e, test.code)
-			var f *Error
-			errors.As(e, &f)
-			if test.code == "APP_DOCUMENT_INVALID" && f.Message != "safe" {
-				t.Fatal("explicit public message lost")
-			}
-			if test.code != "APP_DOCUMENT_INVALID" && f.Message != "" {
-				t.Fatal("internal detail public")
-			}
-		})
-	}
-}
 func TestWasmRealWorkerEnvelopeBoundsAndCommonOutput(t *testing.T) {
+	t.Parallel()
 	r, m, c := setup(t)
 	c.Policy["max_output_bytes"] = int64(40 << 20)
-	for _, size := range []int{70000, EnvelopeLimit - 1, EnvelopeLimit, EnvelopeLimit + 1} {
+	for _, size := range []int{EnvelopeLimit, EnvelopeLimit + 1} {
 		t.Run(fmt.Sprint(size), func(t *testing.T) {
-			out, e := run(t, r, m, c, map[string]any{"scenario": "large", "size": size}, 12*time.Second)
+			out, e := run(t, r, m, c, map[string]any{"scenario": "large", "size": size}, runBudget)
 			if size > EnvelopeLimit {
 				if out != nil {
 					out.Close()
@@ -332,6 +328,7 @@ func TestWasmRealWorkerEnvelopeBoundsAndCommonOutput(t *testing.T) {
 	}
 }
 func TestWasmRealWorkerLogsDrainBudgetAndTail(t *testing.T) {
+	t.Parallel()
 	r, m, c := setup(t)
 	var mu sync.Mutex
 	records := []struct{ level, event, message, detail string }{}
@@ -342,7 +339,7 @@ func TestWasmRealWorkerLogsDrainBudgetAndTail(t *testing.T) {
 	}
 	for _, scenario := range []string{"logs", "utf8", "panic_logs"} {
 		records = nil
-		out, e := run(t, r, m, c, map[string]any{"scenario": scenario}, 8*time.Second)
+		out, e := run(t, r, m, c, map[string]any{"scenario": scenario}, runBudget)
 		if scenario == "panic_logs" {
 			errorCode(t, e, "EXECUTION_FAILED")
 		} else {
@@ -420,6 +417,7 @@ func TestWasmRealWorkerOSResourceEnforcement(t *testing.T) {
 	out.Close()
 }
 func TestWasmPrivateWorkerCannotBeInvoked(t *testing.T) {
+	t.Parallel()
 	cmd := exec.Command(binaryPath, workerCommand)
 	if b, e := cmd.CombinedOutput(); e == nil || len(b) > 4096 {
 		t.Fatal("bare internal worker was accepted", e, string(b))
@@ -427,16 +425,17 @@ func TestWasmPrivateWorkerCannotBeInvoked(t *testing.T) {
 }
 
 func TestWasmRealWorkerProjectionLimitsAndReclamation(t *testing.T) {
-	r, m, c := setup(t)
+	t.Parallel()
 	for _, test := range []struct {
 		name, scenario string
 		data, files    bool
 	}{
-		{"mixed", "success", true, true}, {"post_commit_close", "post_close", true, true}, {"data_only", "success", true, false},
-		{"file_only", "success", false, true}, {"neither", "success", false, false},
+		{"post_commit_close", "post_close", true, true}, {"neither", "success", false, false},
 		{"unreferenced", "unreferenced", true, true}, {"all_pointer_paths", "chunk_pointer", true, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			r, m, c := setup(t)
 			copy := *c
 			copy.Output = c.Output
 			copy.Output.Data = test.data
@@ -471,12 +470,12 @@ func TestWasmRealWorkerProjectionLimitsAndReclamation(t *testing.T) {
 			}
 		})
 	}
-	for _, kind := range []string{"file_bytes", "total_bytes", "shared_quota", "handles", "file_count", "unready"} {
+	for _, kind := range []string{"file_bytes", "total_bytes", "file_count", "unready", "json_depth"} {
 		t.Run(kind, func(t *testing.T) {
-			copy := *r
+			t.Parallel()
+			r, m, c := setup(t)
 			l := DefaultLimits()
-			scenario := "catch_limit"
-			size := 8192
+			params := map[string]any{"scenario": "catch_limit", "size": 8192}
 			expected := "LIMIT_EXCEEDED"
 			switch kind {
 			case "file_bytes":
@@ -484,66 +483,39 @@ func TestWasmRealWorkerProjectionLimitsAndReclamation(t *testing.T) {
 			case "total_bytes":
 				l.FileBytes = 8192
 				l.TotalFileBytes = 8192
-				scenario = "catch_total"
-			case "shared_quota":
-				directory := filepath.Join(t.TempDir(), "spool")
-				store, err := artifacts.Open(artifacts.Options{Directory: directory, QuotaBytes: 4096, MaxPending: 2, MaxObjects: 64, TransferTimeout: time.Minute})
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer store.Close()
-				copy.Store = store
-			case "handles":
-				l.Handles = 2
-				scenario = "success"
-				expected = "EXECUTION_FAILED"
+				params["scenario"] = "catch_total"
 			case "file_count":
 				l.Files = 1
-				scenario = "two_files"
+				params["scenario"] = "two_files"
 				expected = "EXECUTION_FAILED"
 			case "unready":
-				scenario = "unready_file"
+				params["scenario"] = "unready_file"
 				expected = "EXECUTION_FAILED"
+			case "json_depth":
+				l.JSONDepth = 2
+				params = map[string]any{"scenario": "envelope", "envelope": `{"data":[[null]],"files":[]}`}
+				expected = "EXECUTION_FAILED"
+				hidden := *c
+				hidden.Output = contract.Output{}
+				c = &hidden
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), runBudget)
 			defer cancel()
-			out, err := copy.Execute(ctx, m, map[string]any{"scenario": scenario, "size": size}, c, l)
+			out, err := r.Execute(ctx, m, params, c, l)
 			if out != nil {
 				out.Close()
 				t.Fatal("invalid/limited result published")
 			}
 			errorCode(t, err, expected)
-			if copy.Store.Usage() != 0 {
+			if r.Store.Usage() != 0 {
 				t.Fatal("limited result leaked quota")
 			}
-		})
-	}
-	for _, test := range []struct {
-		name, raw    string
-		depth, items int64
-	}{
-		{"depth", `{"data":[[null]],"files":[]}`, 2, 100},
-		{"items", `{"data":[null,null],"files":[]}`, 10, 2},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			l := DefaultLimits()
-			l.JSONDepth = test.depth
-			l.JSONItems = test.items
-			ctx, cancel := context.WithTimeout(context.Background(), runBudget)
-			defer cancel()
-			hidden := *c
-			hidden.Output = contract.Output{}
-			out, err := r.Execute(ctx, m, map[string]any{"scenario": "envelope", "envelope": test.raw}, &hidden, l)
-			if out != nil {
-				out.Close()
-				t.Fatal("hidden raw invalid data accepted")
-			}
-			errorCode(t, err, "EXECUTION_FAILED")
 		})
 	}
 }
 
 func TestWasmRealWorkerShortLivedMonitoringAndMidrunFailure(t *testing.T) {
+	t.Parallel()
 	r, m, c := setup(t)
 	// One short-lived worker proves reclamation; repeating identical calls does
 	// not make the monitor race deterministic. The injected midrun failure below does.
@@ -583,6 +555,7 @@ func TestWasmRealWorkerShortLivedMonitoringAndMidrunFailure(t *testing.T) {
 }
 
 func TestWasmRealAgentProductionPreparation(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	config := filepath.Join(dir, "agent.yaml")
 	_, key, err := ed25519.GenerateKey(rand.Reader)

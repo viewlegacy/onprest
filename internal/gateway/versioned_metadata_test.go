@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -16,7 +17,7 @@ func TestVersionedMetadataRejectsPartialAndInconsistentCachesAndGatesCalls(t *te
 	valid := `{"data":{"openapi":"3.1.0","paths":{"/api/v1/capabilities/get_customer":{"post":{"x-onprest-capability":"get_customer"}}}},"response_kinds":{"get_customer":"select"}}`
 	fixture := versionedTestResponse(agentRequest{Capability: "meta"}, agentResponse{Result: json.RawMessage(valid)})
 	var base map[string]any
-	if decodeJSONNumber(fixture.Result, &base) != nil {
+	if decodeJSONNumber(fixture.Result, &base) != nil || testMetadataError(NewServer(Config{}, io.Discard), fixture.Result) != nil {
 		t.Fatal("invalid test metadata")
 	}
 	for name, mutate := range map[string]func(map[string]any){
@@ -56,44 +57,52 @@ func TestVersionedMetadataRejectsPartialAndInconsistentCachesAndGatesCalls(t *te
 			m["data"].(map[string]any)["paths"] = map[string]any{"/api/v1/capabilities/get_customer": map[string]any{"post": map[string]any{"x-onprest-capability": "other"}}}
 		},
 	} {
-		t.Run(name, func(t *testing.T) {
-			bad := cloneMap(base)
-			mutate(bad)
-			metadata := bad
-			businessCalls := 0
-			s, _, _, cleanup := testServerWithAgent(t, func(req agentRequest) agentResponse {
-				if req.Capability == "meta" {
-					raw, _ := json.Marshal(metadata)
-					return agentResponse{Type: "metadata", ID: req.ID, Result: raw}
-				}
-				businessCalls++
-				if req.DefinitionHash != strings.Repeat("a", 64) {
-					t.Error("business request omitted the prepared definition hash")
-				}
-				return agentResponse{ID: req.ID, Result: json.RawMessage(`{"rows":[],"count":0}`)}
-			})
-			defer cleanup()
-			s.openapi, s.capabilities, s.responseKinds = nil, nil, nil
-			s.fetchMeta()
-			if s.openapi != nil || s.capabilities != nil || s.responseKinds != nil {
-				t.Fatal("invalid metadata reached the cache")
-			}
-			if response := s.callAgent(context.Background(), "get_customer", nil); response.Status != http.StatusServiceUnavailable || businessCalls != 0 {
-				t.Fatal("business request bypassed the metadata gate")
-			}
-			metadata = base
-			s.fetchMeta()
-			if s.openapi == nil || s.callAgent(context.Background(), "get_customer", nil).Status != http.StatusOK || businessCalls != 1 {
-				t.Fatal("valid metadata did not restore the prepared hash path")
-			}
-			value := s.capabilities["get_customer"]
-			value.DefinitionHash = ""
-			s.capabilities["get_customer"] = value
-			if s.callAgent(context.Background(), "get_customer", nil).Status != http.StatusServiceUnavailable || businessCalls != 1 {
-				t.Fatal("empty hash bypassed the metadata gate")
-			}
-		})
+		bad := cloneMap(base)
+		mutate(bad)
+		raw, _ := json.Marshal(bad)
+		if testMetadataError(NewServer(Config{}, io.Discard), raw) == nil {
+			t.Errorf("%s: invalid metadata accepted", name)
+		}
 	}
+	metadata := cloneMap(base)
+	delete(metadata, "response_kinds")
+	businessCalls := 0
+	s, _, _, cleanup := testServerWithAgent(t, func(req agentRequest) agentResponse {
+		if req.Capability == "meta" {
+			raw, _ := json.Marshal(metadata)
+			return agentResponse{Type: "metadata", ID: req.ID, Result: raw}
+		}
+		businessCalls++
+		if req.DefinitionHash != strings.Repeat("a", 64) {
+			t.Error("business request omitted the prepared definition hash")
+		}
+		return agentResponse{ID: req.ID, Result: json.RawMessage(`{"rows":[],"count":0}`)}
+	})
+	defer cleanup()
+	s.openapi, s.capabilities, s.responseKinds = nil, nil, nil
+	s.fetchMeta()
+	if s.openapi != nil || s.capabilities != nil || s.responseKinds != nil {
+		t.Fatal("invalid metadata reached the cache")
+	}
+	if response := s.callAgent(context.Background(), "get_customer", nil); response.Status != http.StatusServiceUnavailable || businessCalls != 0 {
+		t.Fatal("business request bypassed the metadata gate")
+	}
+	metadata = base
+	s.fetchMeta()
+	if s.openapi == nil || s.callAgent(context.Background(), "get_customer", nil).Status != http.StatusOK || businessCalls != 1 {
+		t.Fatal("valid metadata did not restore the prepared hash path")
+	}
+	value := s.capabilities["get_customer"]
+	value.DefinitionHash = ""
+	s.capabilities["get_customer"] = value
+	if s.callAgent(context.Background(), "get_customer", nil).Status != http.StatusServiceUnavailable || businessCalls != 1 {
+		t.Fatal("empty hash bypassed the metadata gate")
+	}
+}
+
+func testMetadataError(s *Server, raw []byte) error {
+	_, _, _, err := s.acceptMetadata(raw)
+	return err
 }
 
 func TestVersionedMetadataHiddenOnlyDocumentRemainsValid(t *testing.T) {

@@ -1,6 +1,4 @@
-//go:build integration
-
-package it
+package agent
 
 import (
 	"os"
@@ -10,7 +8,10 @@ import (
 )
 
 func TestAgentDoesNotDeclareInboundHTTPListener(t *testing.T) {
-	repo := repoRoot(t)
+	repo, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, rel := range []string{
 		filepath.Join("cmd", "agent"),
 		filepath.Join("internal", "agent"),

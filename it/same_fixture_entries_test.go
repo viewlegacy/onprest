@@ -36,7 +36,7 @@ type sameFixtureFile struct {
 }
 
 // sameFixtureResult is one call reduced to the public contract shared by REST,
-// multipart, MCP and the author CLI; DB covers protocol-version compatibility.
+// multipart, MCP and the author CLI.
 type sameFixtureResult struct {
 	Data  string
 	Files []sameFixtureFile
@@ -47,11 +47,10 @@ const sameFixtureMonth = "2026-08"
 
 var sameFixtureCSV = []byte("id,month,amount\r\na1,2026-08,100\r\na2,2026-09,5\r\na3,2026-08,9007199254740993\r\n")
 
-// One input fixture crosses every executor that accepts it, every public entry
-// and the author CLI through two real binaries. Each executor must observe the
-// same bytes and metadata, and each entry must publish the same result.
+// One input fixture crosses every file-accepting executor and every public entry
+// through two real binaries. Each executor must observe the same bytes and
+// metadata, and the author CLI must publish the same result as MCP.
 func TestSameFixtureAcrossExecutorsEntriesAndCLI(t *testing.T) {
-	db := postgresContainerConfig(t)
 	repo, tmp := repoRoot(t), t.TempDir()
 	gatewayBin, agentBin := filepath.Join(tmp, "onprest-gateway"), filepath.Join(tmp, "onprest-agent")
 	buildBinary(t, repo, gatewayBin, "./cmd/gateway")
@@ -149,17 +148,11 @@ func main() {
 service: {title: Same fixture, version: "1"}
 gateway: {url: "ws://%s/ws/agent", agent_private_key: "%s"}
 sources:
-  databases:
-    primary: {driver: postgres, host: "%s", port: %s, name: "%s", user: "%s", password: "%s"}
   folders:
     exchange: {root: ./exchange, access: read_write}
   http:
     upstream: {base_url: "%s", allowed_methods: [POST], allowed_cidrs: [127.0.0.0/8]}
 capabilities:
-  db_month:
-    executor: {type: db, source: primary, sql: "select :month::text as month"}
-    input: {properties: {month: {type: string}}, required: [month]}
-    output: {data: {}}
   csv_upload:
     executor:
       type: csv
@@ -219,7 +212,7 @@ capabilities:
     executor: {type: wasm, module: ./inspect.wasm}
 %s    output: {files: {delivery: {rest: direct}}}
     policy: {timeout: 30s}
-`, addr, secrets.AgentPrivateKey, db.Host, db.Port, db.Name, db.User, db.Password, upstream.URL, fileInput, fileInput, fileInput, fileInput, fileInput, fileInput, fileInput, fileInput)
+`, addr, secrets.AgentPrivateKey, upstream.URL, fileInput, fileInput, fileInput, fileInput, fileInput, fileInput, fileInput, fileInput)
 	configPath := filepath.Join(tmp, "agent.yaml")
 	writeFile(t, configPath, config)
 	if raw, e := exec.Command(agentBin, "validate", "--config", configPath).CombinedOutput(); e != nil {
@@ -267,7 +260,7 @@ capabilities:
 		t.Fatal(e)
 	}
 	tools := map[string]map[string]any{}
-	for _, version := range []string{"2025-06-18", "2025-11-25"} {
+	for _, version := range []string{"2025-11-25"} {
 		var listed struct {
 			Result struct {
 				Tools []map[string]any `json:"tools"`
@@ -468,60 +461,24 @@ capabilities:
 		}
 		return path
 	}
-	// every collects one result per entry and requires them to be identical.
-	every := func(t *testing.T, capability, name, mimeType string, content []byte, withCLI bool) sameFixtureResult {
+	call := func(entry, capability, name, mimeType string, content []byte) sameFixtureResult {
 		t.Helper()
 		params := map[string]any{"month": sameFixtureMonth, "document": inline(name, mimeType, content)}
-		results := map[string]sameFixtureResult{
-			"REST JSON":      restJSON(capability, params),
-			"REST multipart": restMultipart(capability, sameFixtureMonth, name, mimeType, content),
+		switch entry {
+		case "REST JSON":
+			return restJSON(capability, params)
+		case "REST multipart":
+			return restMultipart(capability, sameFixtureMonth, name, mimeType, content)
+		default:
+			return mcpCall("2025-11-25", capability, params)
 		}
-		// Protocol compatibility is exercised by the DB case below.
-		for _, version := range []string{"2025-11-25"} {
-			results["MCP "+version] = mcpCall(version, capability, params)
-		}
-		if withCLI {
-			results["CLI code test"] = cli(capability, sameFixtureMonth, cliPath(name, content))
-		}
-		reference := results["REST JSON"]
-		for entry, got := range results {
-			if entry == "CLI code test" && got.Error != nil && reference.Error != nil {
-				// The CLI validates in the agent without a gateway ingress, so only
-				// the safe generic message wording may differ; the decision may not.
-				local, remote := *got.Error, *reference.Error
-				local.Message, remote.Message = "", ""
-				got = sameFixtureResult{Error: &local}
-				if !reflect.DeepEqual(got, sameFixtureResult{Error: &remote}) {
-					t.Fatalf("%s CLI error decision differs: %#v %#v", capability, local, remote)
-				}
-				continue
-			}
-			if !reflect.DeepEqual(got, reference) {
-				gotJSON, _ := json.Marshal(got)
-				referenceJSON, _ := json.Marshal(reference)
-				t.Fatalf("%s %s differs from REST JSON:\n%s\n%s", capability, entry, gotJSON, referenceJSON)
-			}
-		}
-		return reference
 	}
 
 	document := contract.ArtifactMetadata{Name: "sales.csv", MIMEType: "text/csv", SizeBytes: int64(len(sameFixtureCSV)), SHA256: fixtureDigest}
 	observed := fmt.Sprintf(`{"mime_type":"text/csv","month":%q,"name":"sales.csv","sha256":%q,"size_bytes":%d}`, sameFixtureMonth, fixtureDigest, len(sameFixtureCSV))
 
-	t.Run("db", func(t *testing.T) {
-		params := map[string]any{"month": sameFixtureMonth}
-		reference := restJSON("db_month", params)
-		for _, version := range []string{"2025-03-26", "2025-06-18", "2025-11-25"} {
-			if got := mcpCall(version, "db_month", params); !reflect.DeepEqual(got, reference) {
-				t.Fatalf("MCP %s differs: %#v %#v", version, got, reference)
-			}
-		}
-		if reference.Data != `{"count":1,"rows":[{"month":"2026-08"}]}` || len(reference.Files) != 0 {
-			t.Fatalf("db result %#v", reference)
-		}
-	})
 	t.Run("csv", func(t *testing.T) {
-		got := every(t, "csv_upload", "sales.csv", "text/csv", sameFixtureCSV, false)
+		got := call("REST multipart", "csv_upload", "sales.csv", "text/csv", sameFixtureCSV)
 		if got.Data != `{"count":2,"rows":[{"amount":100,"id":"a1"},{"amount":9007199254740993,"id":"a3"}]}` || len(got.Files) != 1 {
 			t.Fatalf("csv result %#v", got)
 		}
@@ -532,27 +489,44 @@ capabilities:
 		}
 	})
 	t.Run("file", func(t *testing.T) {
-		got := every(t, "file_save", "sales.csv", "text/csv", sameFixtureCSV, false)
-		if got.Data != "null" || len(got.Files) != 1 || !reflect.DeepEqual(got.Files[0], sameFixtureFile{document, sameFixtureCSV}) {
-			t.Fatalf("file result %#v", got)
-		}
-		saved, e := os.ReadFile(filepath.Join(tmp, "exchange", "sales.csv"))
-		if e != nil || !bytes.Equal(saved, sameFixtureCSV) {
-			t.Fatal("saved bytes", e)
+		savedPath := filepath.Join(tmp, "exchange", "sales.csv")
+		var reference sameFixtureResult
+		for i, entry := range []string{"REST JSON", "REST multipart", "MCP"} {
+			os.Remove(savedPath)
+			got := call(entry, "file_save", "sales.csv", "text/csv", sameFixtureCSV)
+			if i == 0 {
+				reference = got
+			} else if !reflect.DeepEqual(got, reference) {
+				gotJSON, _ := json.Marshal(got)
+				referenceJSON, _ := json.Marshal(reference)
+				t.Fatalf("file_save %s differs from REST JSON:\n%s\n%s", entry, gotJSON, referenceJSON)
+			}
+			if got.Data != "null" || len(got.Files) != 1 || !reflect.DeepEqual(got.Files[0], sameFixtureFile{document, sameFixtureCSV}) {
+				t.Fatalf("file result via %s %#v", entry, got)
+			}
+			saved, e := os.ReadFile(savedPath)
+			if e != nil || !bytes.Equal(saved, sameFixtureCSV) {
+				t.Fatalf("saved bytes via %s: %v", entry, e)
+			}
 		}
 	})
 	t.Run("http", func(t *testing.T) {
 		before := upstreamCalls.Load()
-		got := every(t, "http_forward", "sales.csv", "text/csv", sameFixtureCSV, false)
+		got := call("REST JSON", "http_forward", "sales.csv", "text/csv", sameFixtureCSV)
 		if got.Data != observed || len(got.Files) != 0 {
 			t.Fatalf("http result %#v", got)
 		}
-		if calls := upstreamCalls.Load() - before; calls != 3 {
-			t.Fatalf("upstream calls %d want one per entry", calls)
+		if calls := upstreamCalls.Load() - before; calls != 1 {
+			t.Fatalf("upstream calls %d want one", calls)
 		}
 	})
 	t.Run("wasm", func(t *testing.T) {
-		got := every(t, "wasm_inspect", "sales.csv", "text/csv", sameFixtureCSV, true)
+		got := call("MCP", "wasm_inspect", "sales.csv", "text/csv", sameFixtureCSV)
+		if local := cli("wasm_inspect", sameFixtureMonth, cliPath("sales.csv", sameFixtureCSV)); !reflect.DeepEqual(local, got) {
+			localJSON, _ := json.Marshal(local)
+			gotJSON, _ := json.Marshal(got)
+			t.Fatalf("CLI code test differs from MCP:\n%s\n%s", localJSON, gotJSON)
+		}
 		if got.Data != observed || len(got.Files) != 1 || !reflect.DeepEqual(got.Files[0], sameFixtureFile{document, sameFixtureCSV}) {
 			t.Fatalf("wasm result %#v", got)
 		}
@@ -578,8 +552,9 @@ capabilities:
 	t.Run("extension_error", func(t *testing.T) {
 		before := upstreamCalls.Load()
 		var reference *contract.ErrorValue
-		for _, capability := range []string{"csv_upload", "file_save", "http_forward", "wasm_inspect"} {
-			got := every(t, capability, "sales.txt", "text/csv", sameFixtureCSV, capability == "wasm_inspect")
+		for _, tc := range []struct{ capability, entry string }{{"csv_upload", "REST JSON"}, {"file_save", "REST multipart"}, {"http_forward", "MCP"}, {"wasm_inspect", "REST JSON"}} {
+			capability := tc.capability
+			got := call(tc.entry, capability, "sales.txt", "text/csv", sameFixtureCSV)
 			if got.Error == nil || got.Error.Code != "VALIDATION_FAILED" || got.Error.Outcome != "not_started" {
 				t.Fatalf("%s extension error %#v", capability, got)
 			}

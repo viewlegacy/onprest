@@ -59,8 +59,10 @@ func assertFIFONotOpened(t *testing.T, opened <-chan error) {
 // with their type instead of failing the listing. Both the SDK (host ABI) and
 // raw WASI see the same entries, with the sandbox off and on.
 func TestWasmMetadataNeverOpensEntries(t *testing.T) {
+	t.Parallel()
 	for _, on := range []bool{false, true} {
 		t.Run(map[bool]string{false: "off", true: "on"}[on], func(t *testing.T) {
+			t.Parallel()
 			r, m, c, base := sdkSetup(t, on, "read_write")
 			_, opened := metadataFixture(t, base)
 			v := sdkData(t, r, m, c, map[string]any{"scenario": "read-dir-partial", "path": "d"}, DefaultLimits())

@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 )
 
 func wasmSection(id byte, payload []byte) []byte {
@@ -43,6 +42,7 @@ func tinyModule(importModule, importName string, start bool) []byte {
 	return addMetadata(b, Metadata{ABI, CompatibilityVersion, imports})
 }
 func TestWasmNonexecutingStartAndImportSignatures(t *testing.T) {
+	t.Parallel()
 	r, _, c := setup(t)
 	for _, test := range []struct {
 		name, module, function string
@@ -54,6 +54,7 @@ func TestWasmNonexecutingStartAndImportSignatures(t *testing.T) {
 		{"unknown_import", "other", "execute", false, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			path := filepath.Join(t.TempDir(), "module.wasm")
 			os.WriteFile(path, tinyModule(test.module, test.function, test.start), 0600)
 			// Prepare is bounded by the product's ModuleValidationBudget; do not add a shorter deadline.
@@ -67,7 +68,7 @@ func TestWasmNonexecutingStartAndImportSignatures(t *testing.T) {
 			if err != nil {
 				t.Fatal("validation executed trapping start section", err)
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), runBudget)
 			defer cancel()
 			out, err := r.Execute(ctx, m, map[string]any{}, c, DefaultLimits())
 			if out != nil {
@@ -82,11 +83,14 @@ func TestWasmNonexecutingStartAndImportSignatures(t *testing.T) {
 	}
 }
 func TestWasmMetadataTypesAndRawDataStructure(t *testing.T) {
-	r, m, _ := setup(t)
-	meta := m.Metadata()
-	base := fixtureBytes[:len(fixtureBytes)-len(addMetadata(nil, meta))]
+	t.Parallel()
+	r, _, _ := setup(t)
+	valid := tinyModule("", "", false)
+	meta := Metadata{ABI, CompatibilityVersion, []string{}}
+	base := valid[:len(valid)-len(addMetadata(nil, meta))]
 	for _, key := range []string{"abi", "minimum_agent_version", "imports"} {
 		t.Run(key, func(t *testing.T) {
+			t.Parallel()
 			raw := map[string]any{"abi": ABI, "minimum_agent_version": CompatibilityVersion, "imports": meta.Imports}
 			raw[key] = int64(1)
 			path := filepath.Join(t.TempDir(), "module.wasm")

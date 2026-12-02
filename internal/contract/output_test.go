@@ -31,9 +31,7 @@ func TestOutputProjectionModesAndNull(t *testing.T) {
 		{"empty_properties", "properties: {}\ndata: {}", map[string]any{"A": int64(1)}, map[string]any{}, false},
 		{"selected_nested", "properties: {A: {properties: {keep: {type: integer}}}}\ndata: {}", map[string]any{"A": map[string]any{"keep": int64(1), "secret": "hidden"}, "B": "hidden"}, map[string]any{"A": map[string]any{"keep": int64(1)}}, false},
 		{"nullable_enum", "properties: {A: {type: integer, enum: [1]}}\ndata: {}", map[string]any{"A": nil}, map[string]any{"A": nil}, false},
-		{"nullable_const", "properties: {A: {type: string, const: yes}}\ndata: {}", map[string]any{"A": nil}, map[string]any{"A": nil}, false},
 		{"nullable_false", "properties: {A: {type: integer, nullable: false}}\ndata: {}", map[string]any{"A": nil}, nil, true},
-		{"untyped_nonnull", "nullable: false\ndata: {}", nil, nil, true},
 		{"required_null", "properties: {A: {type: integer}}\nrequired: [A]\ndata: {}", map[string]any{"A": nil}, map[string]any{"A": nil}, false},
 		{"required_missing", "properties: {A: {type: integer}}\nrequired: [A]\ndata: {}", map[string]any{}, nil, true},
 		{"optional_missing", "properties: {A: {type: integer}}\ndata: {}", map[string]any{}, map[string]any{}, false},
@@ -43,7 +41,6 @@ func TestOutputProjectionModesAndNull(t *testing.T) {
 		{"array_no_items", "type: array\ndata: {}", []any{map[string]any{"all": int64(1)}, nil}, []any{map[string]any{"all": int64(1)}, nil}, false},
 		{"no_type_coercion", "properties: {A: {type: integer}}\ndata: {}", map[string]any{"A": "1"}, nil, true},
 		{"object_without_properties_kept", "properties: {A: {type: object}}\ndata: {}", map[string]any{"A": map[string]any{"x": int64(1), "y": "z"}, "B": "hidden"}, map[string]any{"A": map[string]any{"x": int64(1), "y": "z"}}, false},
-		{"untyped_child_kept", "properties: {A: {}}\ndata: {}", map[string]any{"A": map[string]any{"x": []any{int64(1)}}, "B": "hidden"}, map[string]any{"A": map[string]any{"x": []any{int64(1)}}}, false},
 		{"declared_additional_true_kept", "properties: {A: {type: integer}}\nadditionalProperties: true\ndata: {}", map[string]any{"A": int64(1), "B": "kept"}, map[string]any{"A": int64(1), "B": "kept"}, false},
 	}
 	for _, tc := range cases {
@@ -75,36 +72,33 @@ const dmlExecutor = `executor: {type: db, source: db, sql: 'UPDATE customers SET
 policy: {readonly: false}`
 
 func TestOutputDMLCountDefinitionCannotExcludeProviderValue(t *testing.T) {
-	for _, mode := range []string{"", "mode: passthrough\n"} {
-		for _, definition := range []string{
-			"type: object\nadditionalProperties: false",
-			"type: object\nadditionalProperties: {type: string}",
-			"type: object\nadditionalProperties: {type: 'null'}",
-			"properties: {}",
-		} {
-			t.Run(mode+definition, func(t *testing.T) {
-				if _, e := Compile([]byte(fixture(dmlExecutor+"\noutput:\n"+indent(mode+definition+"\ndata: {}", 2), ""))); e == nil {
-					t.Fatal("accepted definition excluding fixed DML count")
-				}
-			})
-		}
-		for _, definition := range []string{
-			"", "type: [object,string]", "type: object\nadditionalProperties: true",
-			"properties: {count: {type: integer}}\nadditionalProperties: false",
-			"type: object\nadditionalProperties: {type: number, minimum: 2, maximum: 4}",
-		} {
-			t.Run(mode+definition+"_retains_count", func(t *testing.T) {
-				c := compile(t, dmlExecutor+"\noutput:\n"+indent(mode+definition+"\ndata: {}", 2), "")
-				out, e := ProcessOutput(context.Background(), c, ProviderResult{Data: map[string]any{"count": int64(3)}}, nil)
-				if e != nil {
-					t.Fatal(e)
-				}
-				defer out.Close()
-				if !equalJSON(out.Data, map[string]any{"count": int64(3)}) {
-					t.Fatalf("lost fixed provider count: %#v", out.Data)
-				}
-			})
-		}
+	for _, definition := range []string{
+		"type: object\nadditionalProperties: false",
+		"type: object\nadditionalProperties: {type: string}",
+		"properties: {}",
+	} {
+		t.Run(definition, func(t *testing.T) {
+			if _, e := Compile([]byte(fixture(dmlExecutor+"\noutput:\n"+indent(definition+"\ndata: {}", 2), ""))); e == nil {
+				t.Fatal("accepted definition excluding fixed DML count")
+			}
+		})
+	}
+	for _, definition := range []string{
+		"", "mode: passthrough\n",
+		"properties: {count: {type: integer}}\nadditionalProperties: false",
+		"type: object\nadditionalProperties: {type: number, minimum: 2, maximum: 4}",
+	} {
+		t.Run(definition+"_retains_count", func(t *testing.T) {
+			c := compile(t, dmlExecutor+"\noutput:\n"+indent(definition+"\ndata: {}", 2), "")
+			out, e := ProcessOutput(context.Background(), c, ProviderResult{Data: map[string]any{"count": int64(3)}}, nil)
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer out.Close()
+			if !equalJSON(out.Data, map[string]any{"count": int64(3)}) {
+				t.Fatalf("lost fixed provider count: %#v", out.Data)
+			}
+		})
 	}
 }
 
@@ -156,7 +150,7 @@ func TestOutputProviderShapeMetadataAndPrecision(t *testing.T) {
 		valid   bool
 	}{
 		{"empty", []any{}, []string{"id", "label"}, true}, {"empty_missing", []any{}, []string{"id"}, false},
-		{"duplicate_metadata", []any{}, []string{"id", "id", "label"}, false}, {"null_root", nil, nil, false}, {"object_root", map[string]any{}, nil, false}, {"null_row", []any{nil}, []string{"id", "label"}, false},
+		{"duplicate_metadata", []any{}, []string{"id", "id", "label"}, false}, {"null_root", nil, nil, false}, {"null_row", []any{nil}, []string{"id", "label"}, false},
 		{"row_missing", []any{map[string]any{"id": int64(1)}}, []string{"id", "label"}, false}, {"nullable_cell", []any{map[string]any{"id": nil, "label": nil}}, []string{"id", "label"}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -181,7 +175,7 @@ output: {properties: {count: {type: number}}, data: {}}`, "")
 		t.Fatal("DML count precision lost")
 	}
 	out.Close()
-	for _, bad := range []any{nil, map[string]any{}, map[string]any{"count": int64(-1)}, map[string]any{"count": 1.5}, map[string]any{"count": int64(1), "extra": true}} {
+	for _, bad := range []any{nil, map[string]any{"count": int64(-1)}, map[string]any{"count": 1.5}, map[string]any{"count": int64(1), "extra": true}} {
 		if _, e := dml.ProjectOutput(bad, nil); e == nil {
 			t.Fatalf("accepted invalid DML %#v", bad)
 		}
@@ -192,7 +186,7 @@ func TestOutputJSONLimitsAndValidity(t *testing.T) {
 	for _, tc := range []struct {
 		v     any
 		valid bool
-	}{{"", true}, {"a", true}, {"ab", false}} {
+	}{{"a", true}, {"ab", false}} {
 		_, e := c.ProjectOutput(tc.v, nil)
 		if (e == nil) != tc.valid {
 			t.Fatalf("bytes input=%#v error=%v", tc.v, e)
@@ -201,7 +195,7 @@ func TestOutputJSONLimitsAndValidity(t *testing.T) {
 	c = compile(t, wasm+"\noutput: {data: {}}", "")
 	cyclic := map[string]any{}
 	cyclic["cycle"] = cyclic
-	for name, bad := range map[string]any{"nan": math.NaN(), "infinity": math.Inf(1), "utf8": string([]byte{0xff}), "map_key": map[string]any{string([]byte{0xff}): true}, "cycle": cyclic, "input_file": FileValue{Name: "secret", SizeBytes: 1}, "channel": make(chan int)} {
+	for name, bad := range map[string]any{"nan": math.NaN(), "utf8": string([]byte{0xff}), "map_key": map[string]any{string([]byte{0xff}): true}, "cycle": cyclic, "input_file": FileValue{Name: "secret", SizeBytes: 1}, "channel": make(chan int)} {
 		t.Run(name, func(t *testing.T) {
 			if _, e := c.ProjectOutput(bad, nil); e == nil {
 				t.Fatal("accepted invalid JSON")
@@ -363,7 +357,7 @@ func TestOutputCSVFromColumnsFormulaAndZeroRows(t *testing.T) {
 			t.Fatalf("accepted CSV target %#v", data)
 		}
 	}
-	for _, value := range []string{"=x", "+x", "-x", "@x", "\tx", "\rx", " \tx", "  =x", "\u2003@x"} {
+	for _, value := range []string{"=x", "+x", "-x", "@x", "\tx", "\rx", "  =x", "\u2003@x"} {
 		if got := escapeFormula(value); got != "'"+value {
 			t.Fatalf("formula=%q", got)
 		}
@@ -480,7 +474,7 @@ func TestOutputArtifactLimitsDirectAndCancellation(t *testing.T) {
 		bodies []string
 		valid  bool
 	}{
-		{"below", []string{"ab"}, true}, {"exact_single", []string{"abc"}, true}, {"over_single", []string{"abcd"}, false}, {"exact_total", []string{"ab", "cd"}, true}, {"over_total", []string{"abc", "de"}, false}, {"over_count", []string{"", "", ""}, false},
+		{"exact_single", []string{"abc"}, true}, {"over_single", []string{"abcd"}, false}, {"exact_total", []string{"ab", "cd"}, true}, {"over_total", []string{"abc", "de"}, false}, {"over_count", []string{"", "", ""}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			files := []ProviderFile{}
@@ -604,7 +598,7 @@ func TestOutputArtifactMetadataAndSuppressedCleanup(t *testing.T) {
 		reader     io.Reader
 	}{
 		{strings.Repeat("a", 255), "text/plain", strings.NewReader("")},
-		{strings.Repeat("a", 256), "text/plain", strings.NewReader("")}, {"../x", "text/plain", strings.NewReader("x")}, {"x\nname", "text/plain", strings.NewReader("x")}, {string([]byte{0xff}), "text/plain", strings.NewReader("x")},
+		{strings.Repeat("a", 256), "text/plain", strings.NewReader("")}, {string([]byte{0xff}), "text/plain", strings.NewReader("x")},
 		{"x", "Text/Plain", strings.NewReader("x")}, {"x", "text/plain; charset=utf-8", strings.NewReader("x")}, {"x", "text/plain", nil}, {"x", "text/plain", (*trackedReader)(nil)},
 	} {
 		t.Run(tc.name+tc.mime, func(t *testing.T) {

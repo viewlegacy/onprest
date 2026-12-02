@@ -15,6 +15,7 @@ import (
 )
 
 func TestWasmDirectoryDescriptorAndRewind(t *testing.T) {
+	t.Parallel()
 	for _, on := range []bool{false, true} {
 		for _, synthetic := range []bool{false, true} {
 			t.Run(map[bool]string{false: "off", true: "on"}[on]+map[bool]string{false: "normal", true: "synthetic"}[synthetic], func(t *testing.T) {
@@ -87,9 +88,11 @@ func TestWasmDirectoryDescriptorAndRewind(t *testing.T) {
 }
 
 func TestWasmRealDirectoryPathReplacement(t *testing.T) {
+	t.Parallel()
 	for _, on := range []bool{false, true} {
 		for _, synthetic := range []bool{false, true} {
 			t.Run(map[bool]string{false: "off", true: "on"}[on]+map[bool]string{false: "normal", true: "synthetic"}[synthetic], func(t *testing.T) {
+				t.Parallel()
 				r, m, c, base := bridgeSetup(t, on, "read")
 				dir := filepath.Join(base, "d")
 				if !synthetic {
@@ -151,6 +154,7 @@ func TestWasmRealDirectoryPathReplacement(t *testing.T) {
 }
 
 func TestWasmPositionedBudgetAndOffset(t *testing.T) {
+	t.Parallel()
 	for _, write := range []bool{false, true} {
 		for _, operations := range []int64{1, 2, 3} {
 			t.Run(map[bool]string{false: "pread", true: "pwrite"}[write]+string(rune('0'+operations)), func(t *testing.T) {
@@ -227,6 +231,7 @@ func TestWasmPositionedBudgetAndOffset(t *testing.T) {
 }
 
 func TestWasmPositionedShortGrowthRefundAndEffects(t *testing.T) {
+	t.Parallel()
 	l := DefaultLimits()
 	l.ReadBytes = 8
 	l.TotalReadBytes = 8
@@ -303,6 +308,7 @@ func TestWasmPositionedShortGrowthRefundAndEffects(t *testing.T) {
 }
 
 func TestWasmReadOnlySyncAndRealPositioned(t *testing.T) {
+	t.Parallel()
 	s, base := directSession(t, DefaultLimits())
 	os.WriteFile(filepath.Join(base, "x"), []byte("abcd"), 0600)
 	os.Mkdir(filepath.Join(base, "d"), 0700)
@@ -359,6 +365,7 @@ func TestWasmReadOnlySyncAndRealPositioned(t *testing.T) {
 }
 
 func TestWasmRealReadOnlySyncDirectories(t *testing.T) {
+	t.Parallel()
 	for _, on := range []bool{false, true} {
 		r, m, c, base := bridgeSetup(t, on, "read")
 		os.Mkdir(filepath.Join(base, "d"), 0700)
@@ -399,6 +406,7 @@ func nativeReadOnlySync(t *testing.T, p string) int64 {
 func heldDirectoryPinsPath(on bool) bool { return !on && runtime.GOOS == "windows" }
 
 func TestWasmPositionedReadQuotaAndFailureRefund(t *testing.T) {
+	t.Parallel()
 	for _, quota := range []int64{1, 2, 3} {
 		l := DefaultLimits()
 		l.ReadBytes = quota
@@ -431,6 +439,7 @@ func TestWasmPositionedReadQuotaAndFailureRefund(t *testing.T) {
 // the valid leading entries and reports the error; links are listed, not
 // treated as errors.
 func TestWasmDescriptorEnumerationPartialError(t *testing.T) {
+	t.Parallel()
 	l := DefaultLimits()
 	l.FileOperations = 3
 	s, base := directSession(t, l)

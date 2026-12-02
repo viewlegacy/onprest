@@ -1,4 +1,4 @@
-.PHONY: build build-cross package-release scan-release-binaries finalize-release-artifacts release-artifacts verify-release-artifacts quickstart-db quickstart-db-down reconciliation-db reconciliation-db-down reconciliation-change-order test test-contract-schema vulncheck test-it test-it-postgres-ci test-it-postgres-stability test-it-all-db test-it-database-tls test-it-docker-ops test-it-release-gate fmt vet clean
+.PHONY: check check-all build build-cross package-release scan-release-binaries finalize-release-artifacts release-artifacts verify-release-artifacts quickstart-db quickstart-db-down reconciliation-db reconciliation-db-down reconciliation-change-order test test-contract-schema vulncheck test-it test-it-postgres-ci test-it-postgres-stability test-it-all-db test-it-database-tls test-it-docker-ops test-it-release-gate fmt vet clean
 
 DIST_DIR ?= dist
 RELEASE_DIR ?= release-dist
@@ -78,6 +78,12 @@ test-it-docker-ops:
 
 test-it-release-gate:
 	bash scripts/it_release_gate.sh
+
+check:
+	bash scripts/check.sh
+
+check-all:
+	bash scripts/check.sh --all
 
 fmt:
 	gofmt -w cmd internal it

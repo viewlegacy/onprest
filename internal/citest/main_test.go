@@ -1,7 +1,9 @@
 package main
 
 import (
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -23,30 +25,29 @@ func TestPartitionCoverage(t *testing.T) {
 }
 
 func TestRunnerRejectsFailuresSkipsAndEmptyRunsAndKeepsEvidence(t *testing.T) {
+	if mode := os.Getenv("CITEST_HELPER_MODE"); mode != "" {
+		if mode != "empty" {
+			fmt.Printf(`{"Action":%q,"Package":"fixture","Test":"TestFixture","Elapsed":0.1}`+"\n", mode)
+		}
+		fmt.Println(`{"Action":"pass","Package":"fixture","Elapsed":0.2}`)
+		os.Exit(0)
+	}
 	t.Setenv("GITHUB_STEP_SUMMARY", "")
 	for _, mode := range []string{"pass", "fail", "skip", "empty"} {
 		t.Run(mode, func(t *testing.T) {
-			t.Setenv("CITEST_FIXTURE_MODE", mode)
 			log := filepath.Join(t.TempDir(), "tests.jsonl")
-			args := []string{"test", "-json", "-count=1", "./testdata/fixture"}
-			if mode == "empty" {
-				args = append(args, "-run=^NoTestsSelected$")
-			}
-			status := run(log, args)
-			if (status == 0) != (mode == "pass") {
+			cmd := exec.Command(os.Args[0], "-test.run=^TestRunnerRejectsFailuresSkipsAndEmptyRunsAndKeepsEvidence$")
+			cmd.Env = append(os.Environ(), "CITEST_HELPER_MODE="+mode)
+			if status := run(log, cmd); (status == 0) != (mode == "pass") {
 				t.Fatalf("%s: status %d", mode, status)
 			}
 			for _, path := range []string{log, log + ".md"} {
-				data, err := os.ReadFile(path)
-				if err != nil || len(data) == 0 {
+				if data, err := os.ReadFile(path); err != nil || len(data) == 0 {
 					t.Fatalf("missing evidence %s: %v", path, err)
 				}
 			}
-			if mode == "skip" {
-				data, _ := os.ReadFile(log + ".md")
-				if !strings.Contains(string(data), "skipped: 1") {
-					t.Fatal(string(data))
-				}
+			if data, _ := os.ReadFile(log + ".md"); mode == "skip" && !strings.Contains(string(data), "skipped: 1") {
+				t.Fatal(string(data))
 			}
 		})
 	}

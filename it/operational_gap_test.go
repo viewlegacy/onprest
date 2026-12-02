@@ -9,12 +9,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -267,6 +269,61 @@ func TestDistCLIProvisioningRunsOutsideSourceTree(t *testing.T) {
         id:
           type: integer
 `)
+
+	probe, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gatewayConnections atomic.Int64
+	probeDone := make(chan struct{})
+	go func() {
+		defer close(probeDone)
+		for {
+			conn, err := probe.Accept()
+			if err != nil {
+				return
+			}
+			gatewayConnections.Add(1)
+			_ = conn.Close()
+		}
+	}()
+	validate := exec.Command(agentBin, "validate", "--config", capabilityFile, "--format", "json")
+	validate.Dir = runDir
+	validateOutput, err := validate.CombinedOutput()
+	if err != nil {
+		t.Fatalf("validate before Gateway startup: %v\n%s", err, validateOutput)
+	}
+	if got := string(validateOutput); !strings.Contains(got, `"valid":true`) || !strings.Contains(got, `"database_driver":"postgres"`) || strings.Contains(got, "agent_ready") || strings.Contains(got, "gateway_") {
+		t.Fatalf("validate output=%s", got)
+	}
+	if _, err := os.Stat(filepath.Join(distDir, "onprest-agent.validate.log")); !os.IsNotExist(err) {
+		t.Fatalf("validate success left detail log: %v", err)
+	}
+	pingSentinel := "private_ping_sentinel"
+	missingDB := db
+	missingDB.Name = pingSentinel
+	pingConfig := writePostgresCapability(t, t.TempDir(), missingDB, "ws://"+addr+"/ws/agent", agentKeys.PrivateKey, capabilityBlock("ping_failure", "select 1::int as id"))
+	startupPingOutput, startupPingErr := exec.Command(agentBin, "--config", pingConfig).CombinedOutput()
+	if exitCodeOf(startupPingErr) != 1 || bytes.Contains(startupPingOutput, []byte(pingSentinel)) || !bytes.Contains(startupPingOutput, []byte("agent startup failed")) {
+		t.Fatalf("normal startup ping failure exit=%d output=%s", exitCodeOf(startupPingErr), startupPingOutput)
+	}
+	explainSentinel := "private_explain_sentinel"
+	explainConfig := writePostgresCapability(t, t.TempDir(), db, "ws://"+addr+"/ws/agent", agentKeys.PrivateKey, `explain_failure:
+  executor:
+    type: db
+    source: primary
+    sql: select * from `+explainSentinel+`
+  policy: {readonly: true, timeout: 2s, max_rows: 1, max_output_bytes: 128KB}
+  output: {data: {}, items: {properties: {id: {type: integer}}}}`)
+	startupExplainOutput, startupExplainErr := exec.Command(agentBin, "--config", explainConfig).CombinedOutput()
+	if exitCodeOf(startupExplainErr) != 1 || bytes.Contains(startupExplainOutput, []byte(explainSentinel)) || !bytes.Contains(startupExplainOutput, []byte("agent startup failed")) {
+		t.Fatalf("normal startup EXPLAIN failure exit=%d output=%s", exitCodeOf(startupExplainErr), startupExplainOutput)
+	}
+	_ = probe.Close()
+	<-probeDone
+	if got := gatewayConnections.Load(); got != 0 {
+		t.Fatalf("validate or failed startup attempted %d Gateway connection(s)", got)
+	}
 
 	gatewayCmd, gatewayOut := startShellProcessWithOutput(t, runDir, "set -a; . "+shellQuote(envFile)+"; set +a; exec "+shellQuote(gatewayBin))
 	defer stopProcess(t, gatewayCmd)
@@ -610,6 +667,8 @@ func TestOperationalAgentSecretRotationWithRealBinaries(t *testing.T) {
 	if conn, err := wsDialForError(t, "ws://"+addr+"/ws/agent", oldSecrets.PrivateKey); err == nil {
 		_ = conn.Close()
 		t.Fatal("old agent private key connected after gateway public key rotation")
+	} else if !strings.Contains(err.Error(), "401 Unauthorized") {
+		t.Fatalf("old key dial error = %v, want 401 Unauthorized", err)
 	}
 	newAgent, newAgentOut := startProcessWithOutput(t, tmp, agentBin, nil, []string{"AGENT_CAPABILITY_FILE=" + newCapability})
 	defer stopProcess(t, newAgent)

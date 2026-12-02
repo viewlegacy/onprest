@@ -11,6 +11,7 @@ import (
 // Parser decisions do not require compiling and launching a Wasm worker for
 // every value. The real-worker and REST/MCP tests retain the boundary wiring.
 func TestWasmTerminalEnvelopeValidation(t *testing.T) {
+	t.Parallel()
 	public := func(code, message string) string {
 		// These callers use only JSON-safe ASCII strings.
 		return `{"error":{"kind":"public","code":"` + code + `","message":"` + message + `"}}`

@@ -21,22 +21,25 @@ import (
 )
 
 func TestWasmModuleValidationAndCacheLimits(t *testing.T) {
+	t.Parallel()
 	r, m, _ := setup(t)
-	meta := m.Metadata()
-	base := fixtureBytes[:len(fixtureBytes)-(len(addMetadata(nil, meta)))]
+	valid := tinyModule("", "", false)
+	meta := Metadata{ABI, CompatibilityVersion, []string{}}
+	base := valid[:len(valid)-len(addMetadata(nil, meta))]
 	for _, test := range []struct {
 		name    string
 		bytes   []byte
 		version string
 	}{
-		{"missing_metadata", base, "dev"}, {"duplicate_metadata", addMetadata(fixtureBytes, meta), "dev"}, {"unknown_key", addMetadata(base, map[string]any{"abi": ABI, "minimum_agent_version": "2.0.0", "imports": meta.Imports, "extra": true}), "dev"},
+		{"valid", valid, "dev"}, {"missing_metadata", base, "dev"}, {"duplicate_metadata", addMetadata(valid, meta), "dev"}, {"unknown_key", addMetadata(base, map[string]any{"abi": ABI, "minimum_agent_version": "2.0.0", "imports": meta.Imports, "extra": true}), "dev"},
 		{"duplicate_key", addRawMetadata(base, []byte(`{"abi":"onprest_host_v1","abi":"onprest_host_v1","minimum_agent_version":"2.0.0","imports":[]}`)), "dev"},
 		{"bad_unicode", addRawMetadata(base, []byte("{\"abi\":\"\xff\"}")), "dev"}, {"wrong_abi", addMetadata(base, Metadata{"future", "2.0.0", meta.Imports}), "dev"},
-		{"minimum_version", addMetadata(base, Metadata{ABI, "2.0.1", meta.Imports}), "dev"}, {"unknown_agent", fixtureBytes, "nightly"}, {"old_agent", fixtureBytes, "1.9.9"},
+		{"minimum_version", addMetadata(base, Metadata{ABI, "2.0.1", meta.Imports}), "dev"}, {"unknown_agent", valid, "nightly"}, {"old_agent", valid, "1.9.9"},
 		{"declared_import_mismatch", addMetadata(base, Metadata{ABI, "2.0.0", []string{"onprest_host_v1.call"}}), "dev"}, {"unsorted", addMetadata(base, Metadata{ABI, "2.0.0", []string{"z", "a"}}), "dev"},
 		{"bad_core", []byte("not wasm"), "dev"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			path := filepath.Join(t.TempDir(), "test.wasm")
 			if e := os.WriteFile(path, test.bytes, 0600); e != nil {
 				t.Fatal(e)
@@ -44,8 +47,8 @@ func TestWasmModuleValidationAndCacheLimits(t *testing.T) {
 			copy := *r
 			copy.AgentVersion = test.version
 			copy.Diagnostic = nil
-			if _, e := copy.Prepare(context.Background(), path, "", DefaultLimits()); e == nil {
-				t.Fatal("invalid module accepted")
+			if _, e := copy.Prepare(context.Background(), path, "", DefaultLimits()); (e == nil) != (test.name == "valid") {
+				t.Fatal("validation", e)
 			}
 		})
 	}
@@ -109,6 +112,7 @@ func TestWasmModuleValidationAndCacheLimits(t *testing.T) {
 	}
 }
 func TestWasmResultHandlesQuotasAndCancellation(t *testing.T) {
+	t.Parallel()
 	store, e := artifacts.Open(artifacts.Options{Directory: filepath.Join(t.TempDir(), "spool"), QuotaBytes: 4096, MaxObjects: 128, MaxPending: 2, TransferTimeout: time.Minute})
 	if e != nil {
 		t.Fatal(e)
@@ -196,6 +200,7 @@ func TestWasmResultHandlesQuotasAndCancellation(t *testing.T) {
 	}
 }
 func TestWasmDiagnosticsCommonSinkThresholdsAndConcurrency(t *testing.T) {
+	t.Parallel()
 	for _, level := range []string{"debug", "info", "warn", "error"} {
 		t.Run(level, func(t *testing.T) {
 			var output bytes.Buffer
@@ -269,6 +274,7 @@ func TestWasmDiagnosticsCommonSinkThresholdsAndConcurrency(t *testing.T) {
 	}
 }
 func TestWasmRealWorkerExplicitCancellation(t *testing.T) {
+	t.Parallel()
 	r, m, c := setup(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	var once sync.Once
@@ -332,6 +338,7 @@ func TestWasmDiagnosticsUTF8SplitPipeBoundary(t *testing.T) {
 }
 
 func TestWasmModuleValidationBudgetRefusesUnfinishedValidation(t *testing.T) {
+	t.Parallel()
 	// The fixed budget recorded in architecture.md and the public Docs.
 	if ModuleValidationBudget != 60*time.Second {
 		t.Fatal("module validation budget changed without updating its record", ModuleValidationBudget)

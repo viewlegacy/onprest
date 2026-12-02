@@ -85,7 +85,7 @@ type event struct {
 	Elapsed                       float64
 }
 
-func run(logPath string, args []string) int {
+func run(logPath string, cmd *exec.Cmd) int {
 	if err := os.MkdirAll(filepath.Dir(logPath), 0755); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
@@ -96,7 +96,6 @@ func run(logPath string, args []string) int {
 		return 1
 	}
 	defer log.Close()
-	cmd := exec.Command("go", args...)
 	pipe, err := cmd.StdoutPipe()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -223,5 +222,5 @@ func main() {
 		fmt.Fprintln(os.Stderr, "test arguments are required")
 		os.Exit(1)
 	}
-	os.Exit(run(*log, args))
+	os.Exit(run(*log, exec.Command("go", args...)))
 }

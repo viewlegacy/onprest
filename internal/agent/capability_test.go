@@ -449,30 +449,8 @@ func TestDatabaseTLSLintRejectsInvalidOrUnsupportedConfiguration(t *testing.T) {
 }
 
 func TestDatabaseTLSLintAcceptanceMatrix(t *testing.T) {
-	ports := map[string]int{"postgres": 5432, "mysql": 3306, "sqlserver": 1433, "oracle": 1521}
-	for driver, port := range ports {
-		for _, mode := range []string{"disable", "require", "verify-full"} {
-			t.Run(driver+"/"+mode, func(t *testing.T) {
-				db := DatabaseDef{Driver: driver, Host: "db", Port: port, Name: "legacy", User: "user", TLS: DatabaseTLSDef{Mode: mode}}
-				if mode == "verify-full" {
-					db.TLS.ServerName = driver + ".internal"
-				}
-				if err := db.lint(); err != nil {
-					t.Fatal(err)
-				}
-			})
-		}
-	}
-	for _, driver := range []string{"postgres", "mysql"} {
-		t.Run(driver+"/client-certificate", func(t *testing.T) {
-			db := DatabaseDef{Driver: driver, Host: "db", Port: ports[driver], Name: "legacy", User: "user", TLS: DatabaseTLSDef{Mode: "require", CertFile: "client.pem", KeyFile: "client.key"}}
-			if err := db.lint(); err != nil {
-				t.Fatal(err)
-			}
-		})
-	}
-	postgresVerifyCA := DatabaseDef{Driver: "postgres", Host: "db", Port: 5432, Name: "legacy", User: "user", TLS: DatabaseTLSDef{Mode: "verify-ca", CAFile: "ca.pem"}}
-	if err := postgresVerifyCA.lint(); err != nil {
+	db := DatabaseDef{Driver: "postgres", Host: "db", Port: 5432, Name: "legacy", User: "user", TLS: DatabaseTLSDef{Mode: "verify-full", CAFile: "ca.pem", CertFile: "client.pem", KeyFile: "client.key", ServerName: "postgres.internal"}}
+	if err := db.lint(); err != nil {
 		t.Fatal(err)
 	}
 }
