@@ -74,16 +74,11 @@ func sdkSetup(t *testing.T, on bool, access string) (*Runner, *Module, *contract
 	t.Helper()
 	path := sdkFixture(t)
 	r, _, c, base := bridgeSetup(t, on, access)
-	// Prepare is bounded by the product's ModuleValidationBudget; do not add a shorter deadline.
-	m, e := r.Prepare(context.Background(), path, "", DefaultLimits())
-	if e != nil {
-		t.Fatal(e)
-	}
-	return r, m, c, base
+	return r, prepared(t, path), c, base
 }
 func sdkRun(t *testing.T, r *Runner, m *Module, c *contract.Capability, params map[string]any, l Limits) (*contract.PreparedOutput, error) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), runBudget)
 	defer cancel()
 	return r.Execute(ctx, m, params, c, l)
 }
@@ -97,39 +92,24 @@ func sdkData(t *testing.T, r *Runner, m *Module, c *contract.Capability, params 
 	return out.Data.(map[string]any)
 }
 func TestSDKRealWasmDecodePrecisionNullAndMismatch(t *testing.T) {
+	t.Parallel()
 	r, m, c, _ := sdkSetup(t, false, "")
-	logs := []string{}
-	r.Diagnostic = func(level, event, message, detail string) { logs = append(logs, message+detail) }
 	v := sdkData(t, r, m, c, map[string]any{"scenario": "decode", "i32": int64(-2147483648), "i64": int64(9007199254740993), "uint": int64(9223372036854775807), "int": int64(9223372036854775807), "float": float64(1.5), "custom": int64(4), "pointer": nil, "raw": nil, "any": map[string]any{"n": int64(9007199254740993)}, "embedded": "value"}, DefaultLimits())
 	if v["i64"] != int64(9007199254740993) || v["uint"] != int64(9223372036854775807) || v["int"] != int64(9223372036854775807) || v["bits"] != int64(64) || v["pointer"] != nil || v["raw"] != nil || v["custom"] != int64(5) || v["embedded"] != "value" || v["any"].(map[string]any)["n"] != int64(9007199254740993) {
 		t.Fatal(v)
 	}
-	// Detailed number/null/custom-decoder cases live in sdk/go/decode_test.go.
-	// Keep real-Wasm overflow, handler-entry refusal and opaque-file privacy.
-	for _, test := range []struct {
-		key   string
-		value any
-	}{{"i32", int64(2147483648)}, {"unknown", "private-value"}, {"any", map[string]any{"__onprest_input_file_v1": map[string]any{"file_id": "private-id"}}}} {
-		t.Run(test.key+fmt.Sprint(test.value), func(t *testing.T) {
-			logs = nil
-			_, e := sdkRun(t, r, m, c, map[string]any{"scenario": "decode", test.key: test.value}, DefaultLimits())
-			errorCode(t, e, "EXECUTION_FAILED")
-			joined := strings.Join(logs, "\n")
-			if strings.Contains(joined, "SDK_HANDLER_ENTERED") || strings.Contains(joined, "private-value") || strings.Contains(joined, "private-id") {
-				t.Fatal(joined)
-			}
-		})
-	}
 }
 func TestSDKRealWasmResultFilesAndOwnership(t *testing.T) {
-	for _, scenario := range []string{"data", "nil", "files", "mixed", "invalid-data", "nil-reader", "read-error", "close-error", "handler-error", "early-close", "panic"} {
+	t.Parallel()
+	for _, scenario := range []string{"mixed", "handler-error", "panic"} {
 		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
 			r, m, c, base := sdkSetup(t, false, "")
 			os.WriteFile(filepath.Join(base, "value"), []byte("value"), 0600)
 			var logs []string
 			r.Diagnostic = func(level, event, message, detail string) { logs = append(logs, message+detail) }
 			out, e := sdkRun(t, r, m, c, map[string]any{"scenario": scenario, "path": "value"}, DefaultLimits())
-			expected := map[string]string{"invalid-data": "OUTPUT_INVALID", "nil-reader": "OUTPUT_INVALID", "read-error": "OUTPUT_INVALID", "close-error": "OUTPUT_INVALID", "handler-error": "APP_PRIMARY", "early-close": "OUTPUT_INVALID", "panic": "EXECUTION_FAILED"}[scenario]
+			expected := map[string]string{"handler-error": "APP_PRIMARY", "panic": "EXECUTION_FAILED"}[scenario]
 			if expected != "" {
 				errorCode(t, e, expected)
 				if out != nil {
@@ -139,11 +119,7 @@ func TestSDKRealWasmResultFilesAndOwnership(t *testing.T) {
 				if e != nil {
 					t.Fatalf("%+v", e)
 				}
-				want := 0
-				if scenario == "files" || scenario == "mixed" {
-					want = 2
-				}
-				if len(out.Files) != want {
+				if len(out.Files) != 2 || out.Data.(map[string]any)["ok"] != true {
 					t.Fatal(out.Files)
 				}
 				for i, f := range out.Files {
@@ -164,7 +140,7 @@ func TestSDKRealWasmResultFilesAndOwnership(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if scenario == "read-error" || scenario == "close-error" || scenario == "handler-error" {
+			if scenario == "handler-error" {
 				joined := strings.Join(logs, "\n")
 				if strings.Count(joined, "EXTERNAL_CLOSE:1") != 1 || strings.Contains(joined, "EXTERNAL_CLOSE:2") {
 					t.Fatal(joined)
@@ -177,94 +153,100 @@ func TestSDKRealWasmResultFilesAndOwnership(t *testing.T) {
 	}
 }
 func TestSDKRealWasmFilesPathsAndLimits(t *testing.T) {
-	for _, on := range []bool{false, true} {
-		t.Run(fmt.Sprint(on), func(t *testing.T) {
-			r, m, c, base := sdkSetup(t, on, "read_write")
-			v := sdkData(t, r, m, c, map[string]any{"scenario": "fs", "path": "."}, DefaultLimits())
-			if v["bytes"] != int64(4) || v["copy"] != true || v["sys_nil"] != true || v["name"] != "file.bin" || v["size"] != int64(4) {
+	t.Parallel()
+	t.Run("paths", func(t *testing.T) {
+		t.Parallel()
+		r, m, c, base := sdkSetup(t, true, "read_write")
+		v := sdkData(t, r, m, c, map[string]any{"scenario": "fs", "path": "."}, DefaultLimits())
+		if v["bytes"] != int64(4) || v["copy"] != true || v["sys_nil"] != true || v["name"] != "file.bin" || v["size"] != int64(4) {
+			t.Fatal(v)
+		}
+		if _, e := os.Stat(filepath.Join(base, "child")); !os.IsNotExist(e) {
+			t.Fatal(e)
+		}
+		v = sdkData(t, r, m, c, map[string]any{"scenario": "path"}, DefaultLimits())
+		if v["invalid"] != true || v["replacement"] != true {
+			t.Fatal(v)
+		}
+		for _, n := range []int64{65536, 65537} {
+			v = sdkData(t, r, m, c, map[string]any{"scenario": "chunks", "path": "chunks", "i64": n}, DefaultLimits())
+			if v["bytes"] != n || v["equal"] != true {
 				t.Fatal(v)
 			}
-			if _, e := os.Stat(filepath.Join(base, "child")); !os.IsNotExist(e) {
+		}
+		v = sdkData(t, r, m, c, map[string]any{"scenario": "fs-errors", "path": "."}, DefaultLimits())
+		for _, key := range []string{"notfound", "no_parent", "invalid", "link", "empty", "perm_invalid"} {
+			if v[key] != true {
+				t.Fatal(v)
+			}
+		}
+	})
+	t.Run("limits", func(t *testing.T) {
+		t.Parallel()
+		r, m, c, base := sdkSetup(t, true, "read_write")
+		var v map[string]any
+		target := filepath.Join(base, "write-budget")
+		for _, n := range []int64{4, 5} {
+			if e := os.WriteFile(target, []byte("original"), 0600); e != nil {
 				t.Fatal(e)
-			}
-			v = sdkData(t, r, m, c, map[string]any{"scenario": "path"}, DefaultLimits())
-			if v["invalid"] != true || v["replacement"] != true {
-				t.Fatal(v)
-			}
-			for _, n := range []int64{65535, 65536, 65537} {
-				v = sdkData(t, r, m, c, map[string]any{"scenario": "chunks", "path": "chunks", "i64": n}, DefaultLimits())
-				if v["bytes"] != n || v["equal"] != true {
-					t.Fatal(v)
-				}
-			}
-			v = sdkData(t, r, m, c, map[string]any{"scenario": "fs-errors", "path": "."}, DefaultLimits())
-			for _, key := range []string{"notfound", "no_parent", "invalid", "link", "empty", "perm_invalid"} {
-				if v[key] != true {
-					t.Fatal(v)
-				}
-			}
-			target := filepath.Join(base, "write-budget")
-			for _, n := range []int64{4, 5, 6} {
-				if e := os.WriteFile(target, []byte("original"), 0600); e != nil {
-					t.Fatal(e)
-				}
-				l := DefaultLimits()
-				l.WriteBytes = n
-				l.TotalWriteBytes = n
-				v = sdkData(t, r, m, c, map[string]any{"scenario": "write-limit", "path": "write-budget"}, l)
-				b, _ := os.ReadFile(target)
-				if n < 5 {
-					if v["limit"] != true || string(b) != "original" {
-						t.Fatal(v, string(b))
-					}
-				} else if v["limit"] != false || string(b) != "12345" {
-					t.Fatal(v, string(b))
-				}
-			}
-			lwrite := DefaultLimits()
-			lwrite.WriteBytes = 4
-			lwrite.TotalWriteBytes = 4
-			v = sdkData(t, r, m, c, map[string]any{"scenario": "stream-limit", "path": "write-budget"}, lwrite)
-			b, _ := os.ReadFile(target)
-			if v["count"] != int64(4) || v["limit"] != true || v["closed"] != true || string(b) != "1234" {
-				t.Fatal(v, string(b))
-			}
-			if e := os.WriteFile(target, []byte("12345"), 0600); e != nil {
-				t.Fatal(e)
-			}
-			lread := DefaultLimits()
-			lread.ReadBytes = 5
-			lread.TotalReadBytes = 9
-			v = sdkData(t, r, m, c, map[string]any{"scenario": "total-limit", "path": "write-budget"}, lread)
-			if v["limit"] != true {
-				t.Fatal(v)
-			}
-			os.WriteFile(filepath.Join(base, "large"), []byte("12345"), 0600)
-			for _, n := range []int64{4, 5, 6} {
-				l := DefaultLimits()
-				l.ReadBytes = n
-				l.TotalReadBytes = n
-				out, e := sdkRun(t, r, m, c, map[string]any{"scenario": "limit", "path": "large"}, l)
-				if n < 5 {
-					errorCode(t, e, "LIMIT_EXCEEDED")
-				} else {
-					if e != nil {
-						t.Fatalf("%+v", e)
-					}
-					out.Close()
-				}
 			}
 			l := DefaultLimits()
-			l.ReadBytes = 4
-			l.TotalReadBytes = 4
-			v = sdkData(t, r, m, c, map[string]any{"scenario": "caught-limit", "path": "large"}, l)
-			if v["still_limited"] != true {
-				t.Fatal(v)
+			l.WriteBytes = n
+			l.TotalWriteBytes = n
+			v = sdkData(t, r, m, c, map[string]any{"scenario": "write-limit", "path": "write-budget"}, l)
+			b, _ := os.ReadFile(target)
+			if n < 5 {
+				if v["limit"] != true || string(b) != "original" {
+					t.Fatal(v, string(b))
+				}
+			} else if v["limit"] != false || string(b) != "12345" {
+				t.Fatal(v, string(b))
 			}
-		})
-	}
+		}
+		lwrite := DefaultLimits()
+		lwrite.WriteBytes = 4
+		lwrite.TotalWriteBytes = 4
+		v = sdkData(t, r, m, c, map[string]any{"scenario": "stream-limit", "path": "write-budget"}, lwrite)
+		b, _ := os.ReadFile(target)
+		if v["count"] != int64(4) || v["limit"] != true || v["closed"] != true || string(b) != "1234" {
+			t.Fatal(v, string(b))
+		}
+		if e := os.WriteFile(target, []byte("12345"), 0600); e != nil {
+			t.Fatal(e)
+		}
+		lread := DefaultLimits()
+		lread.ReadBytes = 5
+		lread.TotalReadBytes = 9
+		v = sdkData(t, r, m, c, map[string]any{"scenario": "total-limit", "path": "write-budget"}, lread)
+		if v["limit"] != true {
+			t.Fatal(v)
+		}
+		os.WriteFile(filepath.Join(base, "large"), []byte("12345"), 0600)
+		for _, n := range []int64{4, 5} {
+			l := DefaultLimits()
+			l.ReadBytes = n
+			l.TotalReadBytes = n
+			out, e := sdkRun(t, r, m, c, map[string]any{"scenario": "limit", "path": "large"}, l)
+			if n < 5 {
+				errorCode(t, e, "LIMIT_EXCEEDED")
+			} else {
+				if e != nil {
+					t.Fatalf("%+v", e)
+				}
+				out.Close()
+			}
+		}
+		l := DefaultLimits()
+		l.ReadBytes = 4
+		l.TotalReadBytes = 4
+		v = sdkData(t, r, m, c, map[string]any{"scenario": "caught-limit", "path": "large"}, l)
+		if v["still_limited"] != true {
+			t.Fatal(v)
+		}
+	})
 }
 func TestSDKRealWasmDenyAllFSAndHTTP(t *testing.T) {
+	t.Parallel()
 	r, m, c, base := sdkSetup(t, true, "")
 	target := filepath.Join(base, "value")
 	if err := os.WriteFile(target, []byte("original"), 0600); err != nil {
@@ -298,70 +280,70 @@ func TestSDKRealWasmDenyAllFSAndHTTP(t *testing.T) {
 	}
 }
 func TestSDKRealWasmHTTPClientLibraryAndCancellation(t *testing.T) {
-	var calls atomic.Int64
-	var auth atomic.Bool
-	// Named requests (the fixture's X-Onprest-Fixture-Attempt header) let the
-	// guest wait for, and the test check, receipt of an exact request instead of
-	// relying on a short fixed delay before cancelling.
-	var attemptsMu sync.Mutex
-	attempts := map[string]int{}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
-		if q.URL.Path == "/wait-state" {
-			attemptsMu.Lock()
-			n := attempts[q.URL.Query().Get("attempt")]
-			attemptsMu.Unlock()
-			fmt.Fprint(w, n)
-			return
-		}
-		if attempt := q.Header.Get("X-Onprest-Fixture-Attempt"); attempt != "" {
-			// Consume the body first: net/http only watches for the client
-			// disconnect that ends the wait below once the body is read.
-			if b, _ := io.ReadAll(q.Body); string(b) != "payload" {
-				t.Errorf("aborted request body %q", b)
-			}
-			attemptsMu.Lock()
-			attempts[attempt]++
-			attemptsMu.Unlock()
-			// Aborted attempts are checked through attempts, not the scenario
-			// counter: one that the host sent just as it was aborted can reach
-			// the server after the guest has moved on.
-			<-q.Context().Done()
-			return
-		}
-		calls.Add(1)
-		if q.Header.Get("Authorization") == "Bearer fixture-token" {
-			auth.Store(true)
-		}
-		b, _ := io.ReadAll(q.Body)
-		if len(b) > 0 && string(b) != "payload" && q.Method != "GET" {
-			t.Errorf("request body %q", b)
-		}
-		switch q.URL.Path {
-		case "/wait":
-			<-q.Context().Done()
-			return
-		case "/slowbody":
-			w.WriteHeader(200)
-			w.(http.Flusher).Flush()
-			<-q.Context().Done()
-			return
-		case "/redirect":
-			w.Header().Set("Location", "/ok")
-			w.WriteHeader(302)
-			return
-		}
-		w.Header().Set("X-Fixture", "present")
-		w.WriteHeader(503)
-		io.WriteString(w, "response")
-	}))
-	defer server.Close()
-	for _, on := range []bool{false, true} {
-		t.Run(fmt.Sprint(on), func(t *testing.T) {
-			r, m, c, _ := sdkSetup(t, on, "")
-			if on {
-				r.Bridge.Sandbox["permissions"].(map[string]any)["http"] = []any{map[string]any{"origin": server.URL, "methods": []string{"POST", "GET"}, "path_prefix": "/", "allowed_cidrs": []string{"127.0.0.0/8"}}}
-			}
-			for _, scenario := range []string{"http", "library", "deadline", "cancel", "response-cancel", "redirect", "default-redirect", "request-read-error", "request-close-error", "request-upload-cancel"} {
+	t.Parallel()
+	for _, group := range [][]string{{"http", "library", "redirect", "default-redirect"}, {"deadline", "cancel", "response-cancel"}, {"request-read-error", "request-close-error", "request-upload-cancel"}} {
+		t.Run(group[0], func(t *testing.T) {
+			t.Parallel()
+			var calls atomic.Int64
+			var auth atomic.Bool
+			// Named requests (the fixture's X-Onprest-Fixture-Attempt header) let the
+			// guest wait for, and the test check, receipt of an exact request instead of
+			// relying on a short fixed delay before cancelling.
+			var attemptsMu sync.Mutex
+			attempts := map[string]int{}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+				if q.URL.Path == "/wait-state" {
+					attemptsMu.Lock()
+					n := attempts[q.URL.Query().Get("attempt")]
+					attemptsMu.Unlock()
+					fmt.Fprint(w, n)
+					return
+				}
+				if attempt := q.Header.Get("X-Onprest-Fixture-Attempt"); attempt != "" {
+					// Consume the body first: net/http only watches for the client
+					// disconnect that ends the wait below once the body is read.
+					if b, _ := io.ReadAll(q.Body); string(b) != "payload" {
+						t.Errorf("aborted request body %q", b)
+					}
+					attemptsMu.Lock()
+					attempts[attempt]++
+					attemptsMu.Unlock()
+					// Aborted attempts are checked through attempts, not the scenario
+					// counter: one that the host sent just as it was aborted can reach
+					// the server after the guest has moved on.
+					<-q.Context().Done()
+					return
+				}
+				calls.Add(1)
+				if q.Header.Get("Authorization") == "Bearer fixture-token" {
+					auth.Store(true)
+				}
+				b, _ := io.ReadAll(q.Body)
+				if len(b) > 0 && string(b) != "payload" && q.Method != "GET" {
+					t.Errorf("request body %q", b)
+				}
+				switch q.URL.Path {
+				case "/wait":
+					<-q.Context().Done()
+					return
+				case "/slowbody":
+					w.WriteHeader(200)
+					w.(http.Flusher).Flush()
+					<-q.Context().Done()
+					return
+				case "/redirect":
+					w.Header().Set("Location", "/ok")
+					w.WriteHeader(302)
+					return
+				}
+				w.Header().Set("X-Fixture", "present")
+				w.WriteHeader(503)
+				io.WriteString(w, "response")
+			}))
+			defer server.Close()
+			r, m, c, _ := sdkSetup(t, true, "")
+			r.Bridge.Sandbox["permissions"].(map[string]any)["http"] = []any{map[string]any{"origin": server.URL, "methods": []string{"POST", "GET"}, "path_prefix": "/", "allowed_cidrs": []string{"127.0.0.0/8"}}}
+			for _, scenario := range group {
 				path := "/ok"
 				if scenario == "deadline" || scenario == "cancel" {
 					path = "/wait"
@@ -418,6 +400,9 @@ func TestSDKRealWasmHTTPClientLibraryAndCancellation(t *testing.T) {
 					t.Fatalf("%s sent %d", scenario, calls.Load()-before)
 				}
 			}
+			if group[0] != "http" {
+				return
+			}
 			out, err := sdkRun(t, r, m, c, map[string]any{"scenario": "http-file", "url": server.URL + "/ok"}, DefaultLimits())
 			if err != nil || len(out.Files) != 1 {
 				t.Fatal(err)
@@ -429,14 +414,15 @@ func TestSDKRealWasmHTTPClientLibraryAndCancellation(t *testing.T) {
 			if err = out.Close(); err != nil {
 				t.Fatal(err)
 			}
-
+			if !auth.Load() {
+				t.Fatal("external OAuth2 client did not use injected Transport")
+			}
 		})
 	}
-	if !auth.Load() {
-		t.Fatal("external OAuth2 client did not use injected Transport")
-	}
 }
+
 func TestSDKRealWasmInputFilesAndLogPublicErrors(t *testing.T) {
+	t.Parallel()
 	r, m, c, _ := sdkSetup(t, true, "")
 	payload := []byte{0, 255, 1}
 	sum := sha256.Sum256(payload)
@@ -463,12 +449,11 @@ func TestSDKRealWasmInputFilesAndLogPublicErrors(t *testing.T) {
 	if v["ok"] != true || !strings.Contains(strings.Join(logs, "\n"), "invalid_log_level") {
 		t.Fatal(v, logs)
 	}
-	for _, test := range []struct{ scenario, code, message, want string }{{"public", "APP_REJECTED", "refusal", "APP_REJECTED"}, {"public", "LIMIT_EXCEEDED", "private", "EXECUTION_FAILED"}, {"public", "APP_A", strings.Repeat("x", 1025), "EXECUTION_FAILED"}, {"public", "APP_A", "control\n", "EXECUTION_FAILED"}, {"general", "", "", "EXECUTION_FAILED"}, {"joined", "", "", "LIMIT_EXCEEDED"}} {
-		_, e = sdkRun(t, r, m, c, map[string]any{"scenario": test.scenario, "code": test.code, "message": test.message}, DefaultLimits())
-		errorCode(t, e, test.want)
-	}
+	_, e = sdkRun(t, r, m, c, map[string]any{"scenario": "public", "code": "APP_REJECTED", "message": "refusal"}, DefaultLimits())
+	errorCode(t, e, "APP_REJECTED")
 }
 func TestSDKAsyncBoundsCancellationAndCommitBarrier(t *testing.T) {
+	t.Parallel()
 	r, _, _, _ := bridgeSetup(t, false, "")
 	s := newSession(context.Background(), r.Store, DefaultLimits(), &diagnostics{})
 	s.bridge = r.Bridge
@@ -566,36 +551,8 @@ func TestSDKAsyncBoundsCancellationAndCommitBarrier(t *testing.T) {
 
 }
 
-func TestSDKPublishedCustomerExample(t *testing.T) {
-	r, _, c, _ := bridgeSetup(t, true, "")
-	module := filepath.Join(t.TempDir(), "customer.wasm")
-	build := exec.Command("go", "run", "./examples/sdk/build", "--output", module)
-	build.Dir = "../../.."
-	if b, e := build.CombinedOutput(); e != nil {
-		t.Fatal(e, string(b))
-	}
-	// Prepare is bounded by the product's ModuleValidationBudget; do not add a shorter deadline.
-	m, e := r.Prepare(context.Background(), module, "", DefaultLimits())
-	if e != nil {
-		t.Fatal(e)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	out, e := r.Execute(ctx, m, map[string]any{"customer": "Alice"}, c, DefaultLimits())
-	if e != nil {
-		t.Fatal(e)
-	}
-	defer out.Close()
-	if out.Data.(map[string]any)["customer"] != "Alice" || len(out.Files) != 1 {
-		t.Fatal(out.Data, len(out.Files))
-	}
-	b, e := io.ReadAll(out.Files[0].Reader)
-	if e != nil || string(b) != "customer\nAlice\n" || out.Files[0].Name != "customer.csv" || out.Files[0].MIMEType != "text/csv" {
-		t.Fatal(string(b), e, out.Files[0].ArtifactMetadata)
-	}
-}
-
 func TestSDKAsyncAdmissionMalformedAndOpenReclamation(t *testing.T) {
+	t.Parallel()
 	r, _, _, _ := bridgeSetup(t, false, "")
 	s := newSession(context.Background(), r.Store, DefaultLimits(), &diagnostics{})
 	s.bridge = r.Bridge

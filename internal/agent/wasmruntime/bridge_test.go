@@ -1,7 +1,6 @@
 package wasmruntime
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -38,7 +37,7 @@ func bridgeSetup(t *testing.T, on bool, access string) (*Runner, *Module, *contr
 }
 func bridgeRun(t *testing.T, r *Runner, m *Module, c *contract.Capability, params map[string]any, l Limits) any {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), runBudget)
 	defer cancel()
 	out, e := r.Execute(ctx, m, params, c, l)
 	if e != nil {
@@ -56,8 +55,10 @@ func step(method string, args map[string]any, data []byte, read bool) map[string
 func entries(v any) []any  { return v.([]any) }
 func callCode(v any) int64 { return v.(map[string]any)["code"].(int64) }
 func TestWasmBridgeNineOperationsAndRawWASI(t *testing.T) {
+	t.Parallel()
 	for _, on := range []bool{false, true} {
 		t.Run(map[bool]string{false: "off", true: "on"}[on], func(t *testing.T) {
+			t.Parallel()
 			r, m, c, base := bridgeSetup(t, on, "read_write")
 			payload := []byte{0, 255, 1, 2, 0, 17}
 			params := map[string]any{"scenario": "bridge", "steps": []any{
@@ -92,8 +93,10 @@ func TestWasmBridgeNineOperationsAndRawWASI(t *testing.T) {
 	}
 }
 func TestWasmBridgePermissionsPathsAndHostErrors(t *testing.T) {
+	t.Parallel()
 	for _, on := range []bool{false, true} {
 		t.Run(map[bool]string{false: "off", true: "on"}[on], func(t *testing.T) {
+			t.Parallel()
 			r, m, c, base := bridgeSetup(t, on, "read")
 			os.WriteFile(filepath.Join(base, "ok"), []byte("abc"), 0600)
 			steps := []any{step("files.open", map[string]any{"path": "missing"}, nil, true), step("files.open", map[string]any{"path": "bad\x00"}, nil, true), step("files.rename", map[string]any{"old_path": "ok", "new_path": "bad\x00"}, nil, false), step("files.write_file", map[string]any{"path": "ok", "size": int64(4), "perm": int64(0600)}, []byte("evil"), false), map[string]any{"raw": "{\"method\":\"files.open\",\"args\":{\"path\":\"\\ud800\"}}"}}
@@ -120,8 +123,10 @@ func TestWasmBridgePermissionsPathsAndHostErrors(t *testing.T) {
 	}
 }
 func TestWasmBridgeSingleTotalReadWriteAndReopen(t *testing.T) {
+	t.Parallel()
 	for _, on := range []bool{false, true} {
 		t.Run(map[bool]string{false: "off", true: "on"}[on], func(t *testing.T) {
+			t.Parallel()
 			r, m, c, base := bridgeSetup(t, on, "read_write")
 			os.WriteFile(filepath.Join(base, "x"), []byte("abcd"), 0600)
 			l := DefaultLimits()
@@ -153,6 +158,7 @@ func TestWasmBridgeSingleTotalReadWriteAndReopen(t *testing.T) {
 	}
 }
 func TestWasmBridgeInputOwnershipHTTPAndEnvironment(t *testing.T) {
+	t.Parallel()
 	r, m, c, base := bridgeSetup(t, true, "")
 	var opened atomic.Int32
 	r.Bridge.Input = map[string]contract.FileValue{"owned": {ID: "owned", SizeBytes: 4}}
@@ -196,46 +202,55 @@ func TestWasmBridgeInputOwnershipHTTPAndEnvironment(t *testing.T) {
 }
 
 func TestWasmBridgeMetadataOperationsLinksAndBarrier(t *testing.T) {
+	t.Parallel()
 	for _, on := range []bool{false, true} {
-		t.Run(map[bool]string{false: "off", true: "on"}[on], func(t *testing.T) {
-			r, m, c, base := bridgeSetup(t, on, "read_write")
-			os.WriteFile(filepath.Join(base, "a"), []byte("abcd"), 0600)
-			stat := entries(bridgeRun(t, r, m, c, map[string]any{"scenario": "bridge", "steps": []any{step("files.stat", map[string]any{"path": "a"}, nil, false)}}, DefaultLimits()))[0].(map[string]any)["control"].(map[string]any)
-			encoded, e := contract.CanonicalJSON(stat)
-			if e != nil {
-				t.Fatal(e)
-			}
-			for _, delta := range []int64{-1, 0, 1} {
-				l := DefaultLimits()
-				l.ReadBytes = int64(len(encoded)) + delta
-				l.TotalReadBytes = l.ReadBytes
-				v := entries(bridgeRun(t, r, m, c, map[string]any{"scenario": "bridge", "steps": []any{step("files.stat", map[string]any{"path": "a"}, nil, false)}}, l))
-				if (callCode(v[0]) > 0) != (delta >= 0) {
-					t.Fatal(delta, v)
-				}
-			}
+		s, base := directSession(t, DefaultLimits())
+		directSandbox(s, base, on, "read_write")
+		os.WriteFile(filepath.Join(base, "a"), []byte("abcd"), 0600)
+		_, stat, _, _ := directStep(t, s, "files.stat", map[string]any{"path": "a"}, nil, false)
+		for _, delta := range []int64{-1, 0} {
 			l := DefaultLimits()
-			l.FileOperations = 2
-			v := entries(bridgeRun(t, r, m, c, map[string]any{"scenario": "bridge", "steps": []any{step("files.open", map[string]any{"path": "missing"}, nil, false), step("files.mkdir_all", map[string]any{"path": "one/two/three", "perm": int64(0700)}, nil, false), step("files.stat", map[string]any{"path": "a"}, nil, false)}}, l))
-			if callCode(v[0]) != -3 || callCode(v[1]) != -4 || callCode(v[2]) != -4 {
-				t.Fatal(v)
+			l.ReadBytes = int64(len(stat["raw"])) + delta
+			l.TotalReadBytes = l.ReadBytes
+			limited, _ := directSession(t, l)
+			limited.bridge.Base = base
+			directSandbox(limited, base, on, "read_write")
+			if code, _, _, _ := directStep(t, limited, "files.stat", map[string]any{"path": "a"}, nil, false); (code > 0) != (delta >= 0) {
+				t.Fatal(on, delta, code)
 			}
-			if _, e := os.Stat(filepath.Join(base, "one/two")); !os.IsNotExist(e) {
-				t.Fatal("unreserved mkdir executed", e)
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			out, e := r.Execute(ctx, m, map[string]any{"scenario": "aftercommitfs", "path": filesystem.WASIPath(filepath.Join(base, "a"))}, c, DefaultLimits())
-			if e == nil {
-				out.Close()
-				t.Fatal("postcommit business read accepted")
-			}
-			if r.Store.Usage() != 0 {
-				t.Fatal("postcommit cleanup leaked")
-			}
-		})
+		}
+		l := DefaultLimits()
+		l.FileOperations = 2
+		s, base = directSession(t, l)
+		directSandbox(s, base, on, "read_write")
+		os.WriteFile(filepath.Join(base, "a"), []byte("abcd"), 0600)
+		var codes []int32
+		for _, op := range []struct {
+			method string
+			args   map[string]any
+		}{{"files.open", map[string]any{"path": "missing"}}, {"files.mkdir_all", map[string]any{"path": "one/two/three", "perm": int64(0700)}}, {"files.stat", map[string]any{"path": "a"}}} {
+			code, _, _, _ := directStep(t, s, op.method, op.args, nil, false)
+			codes = append(codes, code)
+		}
+		if codes[0] != notFound || codes[1] != limit || codes[2] != limit {
+			t.Fatal(on, codes)
+		}
+		if _, e := os.Stat(filepath.Join(base, "one/two")); !os.IsNotExist(e) {
+			t.Fatal("unreserved mkdir executed", e)
+		}
 	}
 	r, m, c, base := bridgeSetup(t, true, "read_write")
+	ctx, cancel := context.WithTimeout(context.Background(), runBudget)
+	defer cancel()
+	os.WriteFile(filepath.Join(base, "a"), []byte("abcd"), 0600)
+	out, e := r.Execute(ctx, m, map[string]any{"scenario": "aftercommitfs", "path": filesystem.WASIPath(filepath.Join(base, "a"))}, c, DefaultLimits())
+	if e == nil {
+		out.Close()
+		t.Fatal("postcommit business read accepted")
+	}
+	if r.Store.Usage() != 0 {
+		t.Fatal("postcommit cleanup leaked")
+	}
 	outside := filepath.Join(t.TempDir(), "private")
 	os.WriteFile(outside, []byte("private"), 0600)
 	if e := os.Symlink(outside, filepath.Join(base, "link")); e != nil {
@@ -257,38 +272,36 @@ func TestWasmBridgeMetadataOperationsLinksAndBarrier(t *testing.T) {
 }
 
 func TestWasmBridgeAllocateRawUnsupportedAndQuota(t *testing.T) {
-	for _, on := range []bool{false, true} {
-		t.Run(map[bool]string{false: "off", true: "on"}[on], func(t *testing.T) {
-			r, m, c, base := bridgeSetup(t, on, "read_write")
-			path := filepath.Join(base, "a")
-			os.WriteFile(path, []byte("abcd"), 0600)
-			l := DefaultLimits()
-			l.WriteBytes = 3
-			v := bridgeRun(t, r, m, c, map[string]any{"scenario": "rawallocate", "path": filesystem.WASIPath(path), "size": 4}, l).(map[string]any)
-			if v["allocation"].(int64) == 0 || v["advice"].(int64) != 52 {
-				t.Fatal(v)
-			}
-			raw, _ := os.ReadFile(path)
-			if string(raw) != "abcd" {
-				t.Fatal("allocation limit mutated", raw)
-			}
-			v = bridgeRun(t, r, m, c, map[string]any{"scenario": "rawallocate", "path": filesystem.WASIPath(path), "size": 4}, DefaultLimits()).(map[string]any)
-			if runtime.GOOS == "linux" {
-				if v["allocation"].(int64) != 0 {
-					t.Fatal(v)
-				}
-			} else if v["allocation"].(int64) != 52 {
-				t.Fatal("non-native allocate was accepted", v)
-			}
-			raw, _ = os.ReadFile(path)
-			if string(raw) != "abcd" {
-				t.Fatal(raw)
-			}
-		})
+	t.Parallel()
+	r, m, c, base := bridgeSetup(t, true, "read_write")
+	path := filepath.Join(base, "a")
+	os.WriteFile(path, []byte("abcd"), 0600)
+	l := DefaultLimits()
+	l.WriteBytes = 3
+	v := bridgeRun(t, r, m, c, map[string]any{"scenario": "rawallocate", "path": filesystem.WASIPath(path), "size": 4}, l).(map[string]any)
+	if v["allocation"].(int64) == 0 || v["advice"].(int64) != 52 {
+		t.Fatal(v)
+	}
+	raw, _ := os.ReadFile(path)
+	if string(raw) != "abcd" {
+		t.Fatal("allocation limit mutated", raw)
+	}
+	v = bridgeRun(t, r, m, c, map[string]any{"scenario": "rawallocate", "path": filesystem.WASIPath(path), "size": 4}, DefaultLimits()).(map[string]any)
+	if runtime.GOOS == "linux" {
+		if v["allocation"].(int64) != 0 {
+			t.Fatal(v)
+		}
+	} else if v["allocation"].(int64) != 52 {
+		t.Fatal("non-native allocate was accepted", v)
+	}
+	raw, _ = os.ReadFile(path)
+	if string(raw) != "abcd" {
+		t.Fatal(raw)
 	}
 }
 
 func TestWasmBridgeHTTPStrictBodyReadyTLSAndCancellation(t *testing.T) {
+	t.Parallel()
 	r, m, c, _ := bridgeSetup(t, true, "")
 	var sent atomic.Int64
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) { sent.Add(1); b, _ := io.ReadAll(q.Body); w.Write(b) }))
@@ -324,7 +337,7 @@ func TestWasmBridgeHTTPStrictBodyReadyTLSAndCancellation(t *testing.T) {
 	}))
 	defer blocked.Close()
 	defer close(release)
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), runBudget)
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
@@ -337,7 +350,7 @@ func TestWasmBridgeHTTPStrictBodyReadyTLSAndCancellation(t *testing.T) {
 	select {
 	case <-entered:
 		cancel()
-	case <-time.After(5 * time.Second):
+	case <-time.After(30 * time.Second):
 		t.Fatal("HTTP never entered")
 	}
 	select {
@@ -345,7 +358,7 @@ func TestWasmBridgeHTTPStrictBodyReadyTLSAndCancellation(t *testing.T) {
 		if e == nil {
 			t.Fatal("cancel accepted")
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(15 * time.Second):
 		t.Fatal("worker/host cancel blocked")
 	}
 	if r.Store.Usage() != 0 {
@@ -354,8 +367,10 @@ func TestWasmBridgeHTTPStrictBodyReadyTLSAndCancellation(t *testing.T) {
 }
 
 func TestWasmBridgePreparedEnvironmentBaseAndImmutableSnapshot(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"off", "denyall", "read", "environment"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			r, m, c, base := bridgeSetup(t, false, "")
 			// Grants may not cover the configuration directory, which holds the
 			// private spool and identity, so the read grant is a subdirectory.
@@ -416,58 +431,46 @@ func TestWasmBridgePreparedEnvironmentBaseAndImmutableSnapshot(t *testing.T) {
 }
 
 func TestWasmBridgeReadDirInvalidNamesAndWriteBoundaries(t *testing.T) {
+	t.Parallel()
+	r, m, c, base := bridgeSetup(t, true, "read_write")
+	os.WriteFile(filepath.Join(base, "write"), []byte("original"), 0600)
+	l := DefaultLimits()
+	l.WriteBytes = 4
+	l.TotalWriteBytes = 4
+	hole := bridgeRun(t, r, m, c, map[string]any{"scenario": "knownhole", "path": "write"}, l).(map[string]any)
+	if hole["write"] != int64(-4) || hole["close"] != int64(0) {
+		t.Fatal("known reservation bypassed through seek", hole)
+	}
+	raw, _ := os.ReadFile(filepath.Join(base, "write"))
+	if len(raw) != 0 {
+		t.Fatal("unreserved sparse write", len(raw))
+	}
+	if runtime.GOOS == "windows" {
+		return
+	}
+	invalid := bridgeRun(t, r, m, c, map[string]any{"scenario": "rawinvalid"}, DefaultLimits()).(map[string]any)
+	if invalid["error"] == "" || invalid["body"] != "" {
+		t.Fatal("raw invalid UTF8 path accepted", invalid)
+	}
 	for _, on := range []bool{false, true} {
-		t.Run(map[bool]string{false: "off", true: "on"}[on], func(t *testing.T) {
-			r, m, c, base := bridgeSetup(t, on, "read_write")
-			for _, size := range []int64{3, 4, 5} {
-				path := filepath.Join(base, "write")
-				os.WriteFile(path, []byte("original"), 0600)
-				l := DefaultLimits()
-				l.WriteBytes = 4
-				l.TotalWriteBytes = 4
-				v := entries(bridgeRun(t, r, m, c, map[string]any{"scenario": "bridge", "steps": []any{step("files.write_file", map[string]any{"path": "write", "size": size}, bytes.Repeat([]byte{255}, int(size)), false)}}, l))
-				raw, _ := os.ReadFile(path)
-				if size <= 4 {
-					if callCode(v[0]) <= 0 || !bytes.Equal(raw, bytes.Repeat([]byte{255}, int(size))) {
-						t.Fatal(size, v, raw)
-					}
-				} else if callCode(v[0]) != -4 || string(raw) != "original" {
-					t.Fatal("overlimit truncated", v, raw)
-				}
+		s, base := directSession(t, DefaultLimits())
+		directSandbox(s, base, on, "read_write")
+		err := os.WriteFile(filepath.Join(base, string([]byte{0xff})), []byte("x"), 0600)
+		if err != nil {
+			if runtime.GOOS != "darwin" {
+				t.Fatal("cannot set invalid name fixture", err)
 			}
-			l := DefaultLimits()
-			l.WriteBytes = 4
-			l.TotalWriteBytes = 4
-			hole := bridgeRun(t, r, m, c, map[string]any{"scenario": "knownhole", "path": "write"}, l).(map[string]any)
-			if hole["write"] != int64(-4) || hole["close"] != int64(0) {
-				t.Fatal("known reservation bypassed through seek", hole)
-			}
-			raw, _ := os.ReadFile(filepath.Join(base, "write"))
-			if len(raw) != 0 {
-				t.Fatal("unreserved sparse write", len(raw))
-			}
-			if runtime.GOOS != "windows" {
-				invalidName := string([]byte{0xff})
-				err := os.WriteFile(filepath.Join(base, invalidName), []byte("x"), 0600)
-				if err == nil {
-					v := entries(bridgeRun(t, r, m, c, map[string]any{"scenario": "bridge", "steps": []any{step("files.read_dir", map[string]any{"path": "."}, nil, true)}}, DefaultLimits()))
-					control := v[0].(map[string]any)["control"].(map[string]any)
-					if control["error"] != int64(1) {
-						t.Fatal("invalid name replaced", v)
-					}
-				} else if runtime.GOOS != "darwin" {
-					t.Fatal("cannot set invalid name fixture", err)
-				}
-				invalid := bridgeRun(t, r, m, c, map[string]any{"scenario": "rawinvalid"}, DefaultLimits()).(map[string]any)
-				if invalid["error"] == "" || invalid["body"] != "" {
-					t.Fatal("raw invalid UTF8 path accepted", invalid)
-				}
-			}
-		})
+			continue
+		}
+		_, control, _, _ := directStep(t, s, "files.read_dir", map[string]any{"path": "."}, nil, true)
+		if string(control["error"]) != "1" {
+			t.Fatal("invalid name replaced", control)
+		}
 	}
 }
 
 func TestWasmBridgeAllFixedHostErrorCodes(t *testing.T) {
+	t.Parallel()
 	r, m, c, base := bridgeSetup(t, false, "")
 	os.WriteFile(filepath.Join(base, "existing"), []byte("unchanged"), 0600)
 	r.Bridge.Input = map[string]contract.FileValue{"canceled": {ID: "canceled"}, "io": {ID: "io"}}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,17 +11,30 @@ import (
 	"testing"
 )
 
+var binary string
+
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "onprest-agent-test")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	binary = filepath.Join(dir, "onprest-agent")
+	if runtime.GOOS == "windows" {
+		binary += ".exe"
+	}
+	code := 1
+	if output, err := exec.Command("go", "build", "-trimpath", "-o", binary, ".").CombinedOutput(); err != nil {
+		fmt.Fprintf(os.Stderr, "build: %v\n%s", err, output)
+	} else {
+		code = m.Run()
+	}
+	_ = os.RemoveAll(dir)
+	os.Exit(code)
+}
+
 func TestAgentProcessRoutingAndStartupFailureDoNotLeakInput(t *testing.T) {
 	dir := t.TempDir()
-	name := "onprest-agent"
-	if runtime.GOOS == "windows" {
-		name += ".exe"
-	}
-	binary := filepath.Join(dir, name)
-	build := exec.Command("go", "build", "-trimpath", "-o", binary, ".")
-	if output, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build: %v\n%s", err, output)
-	}
 
 	for _, args := range [][]string{{"unknown"}, {"--unknown"}} {
 		cmd := exec.Command(binary, args...)
@@ -50,15 +64,6 @@ func TestAgentProcessRoutingAndStartupFailureDoNotLeakInput(t *testing.T) {
 
 func TestUnsafeConfigurationKeysStaySingleRecordInRealProcess(t *testing.T) {
 	dir := t.TempDir()
-	name := "onprest-agent"
-	if runtime.GOOS == "windows" {
-		name += ".exe"
-	}
-	binary := filepath.Join(dir, name)
-	build := exec.Command("go", "build", "-trimpath", "-o", binary, ".")
-	if output, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build: %v\n%s", err, output)
-	}
 	const sentinel = "RAW_KEY_SENTINEL"
 	config := filepath.Join(dir, "unsafe-key.yaml")
 	content := `schema_version: 1
@@ -115,15 +120,7 @@ capabilities:
 
 func TestNormalStartupDatabaseOpenFailureKeepsPrivateDetailLocal(t *testing.T) {
 	dir := t.TempDir()
-	name := "onprest-agent"
-	if runtime.GOOS == "windows" {
-		name += ".exe"
-	}
-	binary := filepath.Join(dir, name)
-	build := exec.Command("go", "build", "-trimpath", "-o", binary, ".")
-	if output, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build: %v\n%s", err, output)
-	}
+	_ = os.Remove(binary + ".log")
 	const sentinel = "PRIVATE_OPEN_SENTINEL"
 	config := filepath.Join(dir, "open-failure.yaml")
 	content := `schema_version: 1

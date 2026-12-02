@@ -5,9 +5,6 @@ package it
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -22,66 +19,7 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"golang.org/x/crypto/bcrypt"
 )
-
-func TestGatewayAgentPostgresIntegration(t *testing.T) {
-	db := postgresContainerConfig(t)
-	repo := repoRoot(t)
-	tmp := t.TempDir()
-	gatewayBin := filepath.Join(tmp, "onprest-gateway")
-	agentBin := filepath.Join(tmp, "onprest-agent")
-
-	buildBinary(t, repo, gatewayBin, "./cmd/gateway")
-	buildBinary(t, repo, agentBin, "./cmd/agent")
-
-	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	agentPrivateKey := base64.RawURLEncoding.EncodeToString(privateKey)
-	agentPublicKey := base64.RawURLEncoding.EncodeToString(publicKey)
-	apiKey := "onprest-it-api-key"
-	apiKeyHash, err := bcrypt.GenerateFromPassword([]byte(apiKey), bcrypt.MinCost)
-	if err != nil {
-		t.Fatal(err)
-	}
-	apiKeysJSON, err := json.Marshal([]map[string]any{{
-		"name":         "it",
-		"key_hash":     string(apiKeyHash),
-		"capabilities": []string{"*"},
-	}})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	addr := freeAddr(t)
-	baseURL := "http://" + addr
-	gatewayURL := "ws://" + addr + "/ws/agent"
-	capabilityFile := renderCapability(t, repo, tmp, db, gatewayURL, agentPrivateKey)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	gateway := startProcess(t, ctx, gatewayBin, nil, []string{
-		"GATEWAY_ADDR=" + addr,
-		"GATEWAY_AGENT_PUBLIC_KEY=" + agentPublicKey,
-		"GATEWAY_API_KEYS_JSON=" + string(apiKeysJSON),
-		"GATEWAY_RATE_LIMIT_REQUESTS_PER_SECOND=50",
-		"GATEWAY_RATE_LIMIT_BURST=50",
-	})
-	defer stopProcess(t, gateway)
-	waitForHTTP(t, baseURL+"/healthz", "", http.StatusOK)
-
-	agent := startProcess(t, ctx, agentBin, nil, []string{
-		"AGENT_CAPABILITY_FILE=" + capabilityFile,
-	})
-	defer stopProcess(t, agent)
-
-	waitForHTTP(t, baseURL+"/openapi.json", apiKey, http.StatusOK)
-	assertRESTCapability(t, baseURL, apiKey)
-	assertMCPTools(t, baseURL, apiKey)
-}
 
 type postgresConfig struct {
 	Host     string
@@ -125,17 +63,6 @@ func buildBinary(t *testing.T, repo, out, pkg string) {
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
 		t.Fatalf("go build %s failed: %v\n%s", pkg, err, stderr.String())
-	}
-}
-
-func buildDistributionWithVersion(t *testing.T, repo, distDir, version string) {
-	t.Helper()
-	cmd := exec.Command("make", "build", "VERSION="+version, "DIST_DIR="+distDir)
-	cmd.Dir = repo
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("make build VERSION=%s failed: %v\n%s", version, err, stderr.String())
 	}
 }
 

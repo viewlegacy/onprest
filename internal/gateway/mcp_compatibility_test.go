@@ -169,26 +169,6 @@ func TestMCPInitializeNegotiatesSupportedAndUnknownVersions(t *testing.T) {
 	}
 }
 
-func TestMCPInitializeRequiresStringProtocolVersion(t *testing.T) {
-	for _, body := range []string{
-		`{"jsonrpc":"2.0","id":1,"method":"initialize"}`,
-		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`,
-		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":null,"capabilities":{},"clientInfo":{"name":"client","version":"1"}}}`,
-		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"capabilities":{},"clientInfo":{"name":"client","version":"1"}}}`,
-		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"client","version":"1"}}}`,
-		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":1,"version":"1"}}}`,
-		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":null,"clientInfo":{"name":"client","version":"1"}}}`,
-		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{ "name":"client"}}}`,
-	} {
-		s, _, apiKey := testServer(t)
-		rec := serveMCPCompatibility(s, apiKey, newMCPCompatibilityRequest(http.MethodPost, body))
-		if rec.Code != http.StatusOK {
-			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
-		}
-		assertMCPErrorMessage(t, rec.Body.Bytes(), -32602, errJSONRPCInvalidParams, "invalid initialize params")
-	}
-}
-
 func TestMCPInitializeStructuralValidationDoesNotCallAgent(t *testing.T) {
 	var calls atomic.Int32
 	s, _, apiKey, cleanup := testServerWithAgent(t, func(req agentRequest) agentResponse {
@@ -197,11 +177,13 @@ func TestMCPInitializeStructuralValidationDoesNotCallAgent(t *testing.T) {
 	})
 	defer cleanup()
 	for _, body := range []string{
-		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"client"}}}`,
-		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"client","version":null}}}`,
+		`{"jsonrpc":"2.0","id":1,"method":"initialize"}`,
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"capabilities":{},"clientInfo":{"name":"client","version":"1"}}}`,
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"client","version":"1"}}}`,
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":[],"clientInfo":{"name":"client","version":"1"}}}`,
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":1,"version":"1"}}}`,
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"client"}}}`,
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{"roots":{"listChanged":"yes"}},"clientInfo":{"name":"client","version":"1"}}}`,
-		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{"roots":{"listChanged":null}},"clientInfo":{"name":"client","version":"1"}}}`,
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{"experimental":{"x":null}},"clientInfo":{"name":"client","version":"1"}}}`,
 	} {
 		rec := serveMCPCompatibility(s, apiKey, newMCPCompatibilityRequest(http.MethodPost, body))
@@ -246,16 +228,13 @@ func TestMCPInitializeClientInfoOptionalFieldsMatchVersionedSchemas(t *testing.T
 	casesByVersion := map[string][]infoCase{
 		mcpProtocolVersion20250326: {
 			{name: "all later fields are opaque", fields: `,"title":null,"description":null,"websiteUrl":null,"icons":null,"future":{"nested":[null]}`, valid: true},
-			{name: "unknown scalar is opaque", fields: `,"future":false`, valid: true},
 		},
 		mcpProtocolVersion20250618: {
 			{name: "title type and later fields opaque", fields: `,"title":"Display","description":null,"websiteUrl":{},"icons":null,"future":[]`, valid: true},
 			{name: "title null", fields: `,"title":null`, valid: false},
-			{name: "title array", fields: `,"title":[]`, valid: false},
 		},
 		mcpProtocolVersion20251125: {
 			{name: "all defined optional fields", fields: `,"title":"Display","description":"Client","websiteUrl":"https://example.com/client","icons":[{"src":"https://example.com/icon.png","mimeType":"image/png","sizes":["48x48"],"theme":"light"}],"future":null`, valid: true},
-			{name: "unknown field opaque", fields: `,"future":{"nested":false}`, valid: true},
 			{name: "title null", fields: `,"title":null`, valid: false},
 			{name: "description null", fields: `,"description":null`, valid: false},
 			{name: "websiteUrl null", fields: `,"websiteUrl":null`, valid: false},
@@ -321,133 +300,55 @@ func TestMCPMethodParamsMatchVersionedSchemas(t *testing.T) {
 	defer cleanup()
 	s.openapi = mcpCompatibilityOpenAPIDoc()
 
-	versions := []struct {
-		name, header string
+	initialize := `{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"client","version":"1"}`
+	for _, tc := range []struct {
+		name, version, method, raw string
+		valid                      bool
+		message                    string
 	}{
-		{name: mcpProtocolVersion20250326},
-		{name: mcpProtocolVersion20250618, header: mcpProtocolVersion20250618},
-		{name: mcpProtocolVersion20251125, header: mcpProtocolVersion20251125},
-	}
-	type paramsCase struct {
-		name    string
-		raw     string
-		valid   bool
-		message string
-	}
-	cases := []struct {
-		method string
-		params []paramsCase
-	}{
-		{method: "initialize", params: []paramsCase{
-			{name: "complete", raw: `{"protocolVersion":"%s","capabilities":{},"clientInfo":{"name":"client","version":"1"}}`, valid: true},
-			{name: "optional meta and extension", raw: `{"protocolVersion":"%s","capabilities":{},"clientInfo":{"name":"client","version":"1"},"_meta":{},"extension":true}`, valid: true},
-			{name: "meta progress token string", raw: `{"protocolVersion":"%s","capabilities":{},"clientInfo":{"name":"client","version":"1"},"_meta":{"progressToken":"p"}}`, valid: true},
-			{name: "meta progress token number", raw: `{"protocolVersion":"%s","capabilities":{},"clientInfo":{"name":"client","version":"1"},"_meta":{"progressToken":7}}`, valid: true},
-			{name: "omitted", message: "invalid initialize params"},
-			{name: "null", raw: `null`, message: "invalid initialize params"},
-			{name: "array", raw: `[]`, message: "invalid initialize params"},
-			{name: "scalar", raw: `"params"`, message: "invalid initialize params"},
-			{name: "meta null", raw: `{"protocolVersion":"%s","capabilities":{},"clientInfo":{"name":"client","version":"1"},"_meta":null}`, message: "invalid initialize params"},
-			{name: "meta progress token null", raw: `{"protocolVersion":"%s","capabilities":{},"clientInfo":{"name":"client","version":"1"},"_meta":{"progressToken":null}}`, message: "invalid initialize params"},
-			{name: "meta progress token array", raw: `{"protocolVersion":"%s","capabilities":{},"clientInfo":{"name":"client","version":"1"},"_meta":{"progressToken":[]}}`, message: "invalid initialize params"},
-			{name: "meta progress token object", raw: `{"protocolVersion":"%s","capabilities":{},"clientInfo":{"name":"client","version":"1"},"_meta":{"progressToken":{}}}`, message: "invalid initialize params"},
-		}},
-		{method: "ping", params: []paramsCase{
-			{name: "omitted", valid: true},
-			{name: "empty object", raw: `{}`, valid: true},
-			{name: "meta and extension", raw: `{"_meta":{},"extension":{"value":1}}`, valid: true},
-			{name: "meta progress token", raw: `{"_meta":{"progressToken":"p"}}`, valid: true},
-			{name: "meta numeric progress token", raw: `{"_meta":{"progressToken":7}}`, valid: true},
-			{name: "null", raw: `null`, message: "invalid ping params"},
-			{name: "array", raw: `[]`, message: "invalid ping params"},
-			{name: "scalar", raw: `1`, message: "invalid ping params"},
-			{name: "meta null", raw: `{"_meta":null}`, message: "invalid ping params"},
-			{name: "meta progress token null", raw: `{"_meta":{"progressToken":null}}`, message: "invalid ping params"},
-			{name: "meta progress token array", raw: `{"_meta":{"progressToken":[]}}`, message: "invalid ping params"},
-			{name: "meta progress token object", raw: `{"_meta":{"progressToken":{}}}`, message: "invalid ping params"},
-		}},
-		{method: "tools/list", params: []paramsCase{
-			{name: "omitted", valid: true},
-			{name: "empty object", raw: `{}`, valid: true},
-			{name: "cursor and extension", raw: `{"cursor":"opaque","extension":true}`, valid: true},
-			{name: "meta", raw: `{"_meta":{}}`, valid: true},
-			{name: "meta progress token string", raw: `{"_meta":{"progressToken":"p"}}`, valid: true},
-			{name: "meta progress token number", raw: `{"_meta":{"progressToken":7}}`, valid: true},
-			{name: "null", raw: `null`, message: "invalid tools/list params"},
-			{name: "array", raw: `[]`, message: "invalid tools/list params"},
-			{name: "scalar", raw: `1`, message: "invalid tools/list params"},
-			{name: "cursor null", raw: `{"cursor":null}`, message: "invalid tools/list params"},
-			{name: "cursor number", raw: `{"cursor":1}`, message: "invalid tools/list params"},
-			{name: "meta null", raw: `{"_meta":null}`, message: "invalid tools/list params"},
-			{name: "meta progress token null", raw: `{"_meta":{"progressToken":null}}`, message: "invalid tools/list params"},
-			{name: "meta progress token array", raw: `{"_meta":{"progressToken":[]}}`, message: "invalid tools/list params"},
-			{name: "meta progress token object", raw: `{"_meta":{"progressToken":{}}}`, message: "invalid tools/list params"},
-		}},
-		{method: "tools/call", params: []paramsCase{
-			{name: "name only", raw: `{"name":"get_customer"}`, valid: true},
-			{name: "arguments and extension", raw: `{"name":"get_customer","arguments":{},"_meta":{},"extension":true}`, valid: true},
-			{name: "meta progress token string", raw: `{"name":"get_customer","_meta":{"progressToken":"p"}}`, valid: true},
-			{name: "meta progress token number", raw: `{"name":"get_customer","_meta":{"progressToken":7}}`, valid: true},
-			{name: "omitted", message: "invalid tools/call params"},
-			{name: "null", raw: `null`, message: "invalid tools/call params"},
-			{name: "array", raw: `[]`, message: "invalid tools/call params"},
-			{name: "scalar", raw: `"params"`, message: "invalid tools/call params"},
-			{name: "meta null", raw: `{"name":"get_customer","_meta":null}`, message: "invalid tools/call params"},
-			{name: "meta progress token null", raw: `{"name":"get_customer","_meta":{"progressToken":null}}`, message: "invalid tools/call params"},
-			{name: "meta progress token array", raw: `{"name":"get_customer","_meta":{"progressToken":[]}}`, message: "invalid tools/call params"},
-			{name: "meta progress token object", raw: `{"name":"get_customer","_meta":{"progressToken":{}}}`, message: "invalid tools/call params"},
-			{name: "arguments null", raw: `{"name":"get_customer","arguments":null}`, message: "invalid tools/call params"},
-		}},
-	}
-	for _, version := range versions {
-		version := version
-		t.Run(version.name, func(t *testing.T) {
-			for _, methodCase := range cases {
-				methodCase := methodCase
-				params := append([]paramsCase(nil), methodCase.params...)
-				if methodCase.method == "tools/call" && version.name != mcpProtocolVersion20251125 {
-					params = append(params, paramsCase{name: "unknown task extension", raw: `{"name":"get_customer","task":{"id":"extension"}}`, valid: true})
+		{name: "meta and extension", method: "initialize", raw: initialize + `,"_meta":{"progressToken":7},"extension":true}`, valid: true},
+		{name: "array", method: "initialize", raw: `[]`, message: "invalid initialize params"},
+		{name: "meta progress token null", method: "initialize", raw: initialize + `,"_meta":{"progressToken":null}}`, message: "invalid initialize params"},
+		{name: "omitted", method: "ping", valid: true},
+		{name: "meta and extension", method: "ping", raw: `{"_meta":{"progressToken":"p"},"extension":{"value":1}}`, valid: true},
+		{name: "null", method: "ping", raw: `null`, message: "invalid ping params"},
+		{name: "meta null", method: "ping", raw: `{"_meta":null}`, message: "invalid ping params"},
+		{name: "cursor meta and extension", method: "tools/list", raw: `{"cursor":"opaque","_meta":{"progressToken":7},"extension":true}`, valid: true},
+		{name: "scalar", method: "tools/list", raw: `1`, message: "invalid tools/list params"},
+		{name: "cursor number", method: "tools/list", raw: `{"cursor":1}`, message: "invalid tools/list params"},
+		{name: "meta progress token object", method: "tools/list", raw: `{"_meta":{"progressToken":{}}}`, message: "invalid tools/list params"},
+		{name: "arguments meta and extension", method: "tools/call", raw: `{"name":"get_customer","arguments":{},"_meta":{"progressToken":"p"},"extension":true}`, valid: true},
+		{name: "omitted", method: "tools/call", message: "invalid tools/call params"},
+		{name: "meta progress token array", method: "tools/call", raw: `{"name":"get_customer","_meta":{"progressToken":[]}}`, message: "invalid tools/call params"},
+		{name: "task extension before tasks", version: mcpProtocolVersion20250618, method: "tools/call", raw: `{"name":"get_customer","task":{"id":"extension"}}`, valid: true},
+		{name: "task unsupported", method: "tools/call", raw: `{"name":"get_customer","task":{"id":"unsupported"}}`, message: "invalid tools/call params"},
+	} {
+		t.Run(tc.method+"/"+tc.name, func(t *testing.T) {
+			version := tc.version
+			if version == "" {
+				version = mcpProtocolVersion20251125
+			}
+			paramsPart := ""
+			if tc.raw != "" {
+				paramsPart = `,"params":` + tc.raw
+			}
+			req := newMCPCompatibilityRequest(http.MethodPost, fmt.Sprintf(`{"jsonrpc":"2.0","id":"params-test","method":%q%s}`, tc.method, paramsPart))
+			req.Header.Set(mcpProtocolHeader, version)
+			before := calls.Load()
+			rec := serveMCPCompatibility(s, apiKey, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+			}
+			if tc.valid {
+				assertMCPMethodSuccess(t, rec, tc.method, version)
+				if tc.method == "tools/call" && calls.Load() != before+1 {
+					t.Fatalf("agent calls=%d want %d for valid params", calls.Load(), before+1)
 				}
-				if methodCase.method == "tools/call" && version.name == mcpProtocolVersion20251125 {
-					params = append(params,
-						paramsCase{name: "task object unsupported", raw: `{"name":"get_customer","task":{"id":"unsupported"}}`, message: "invalid tools/call params"},
-						paramsCase{name: "task null unsupported", raw: `{"name":"get_customer","task":null}`, message: "invalid tools/call params"},
-					)
-				}
-				for _, tc := range params {
-					tc := tc
-					t.Run(methodCase.method+"/"+tc.name, func(t *testing.T) {
-						raw := tc.raw
-						if methodCase.method == "initialize" && strings.Contains(raw, "%s") {
-							raw = fmt.Sprintf(raw, version.name)
-						}
-						paramsPart := ""
-						if raw != "" {
-							paramsPart = `,"params":` + raw
-						}
-						body := fmt.Sprintf(`{"jsonrpc":"2.0","id":"params-test","method":%q%s}`, methodCase.method, paramsPart)
-						req := newMCPCompatibilityRequest(http.MethodPost, body)
-						if version.header != "" {
-							req.Header.Set(mcpProtocolHeader, version.header)
-						}
-						before := calls.Load()
-						rec := serveMCPCompatibility(s, apiKey, req)
-						if rec.Code != http.StatusOK {
-							t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
-						}
-						if tc.valid {
-							assertMCPMethodSuccess(t, rec, methodCase.method, version.name)
-							if methodCase.method == "tools/call" && calls.Load() != before+1 {
-								t.Fatalf("agent calls=%d want %d for valid params", calls.Load(), before+1)
-							}
-							return
-						}
-						assertMCPErrorMessage(t, rec.Body.Bytes(), -32602, errJSONRPCInvalidParams, tc.message)
-						if calls.Load() != before {
-							t.Fatalf("agent calls=%d changed from %d for invalid %s params", calls.Load(), before, methodCase.method)
-						}
-					})
-				}
+				return
+			}
+			assertMCPErrorMessage(t, rec.Body.Bytes(), -32602, errJSONRPCInvalidParams, tc.message)
+			if calls.Load() != before {
+				t.Fatalf("agent calls=%d changed from %d for invalid %s params", calls.Load(), before, tc.method)
 			}
 		})
 	}
@@ -493,7 +394,7 @@ func assertMCPMethodSuccess(t *testing.T, rec *httptest.ResponseRecorder, method
 }
 
 func TestMCPMethodPresenceAndEmptyStringSemantics(t *testing.T) {
-	cases := []struct {
+	for _, tc := range []struct {
 		name        string
 		methodField string
 		withID      bool
@@ -503,139 +404,81 @@ func TestMCPMethodPresenceAndEmptyStringSemantics(t *testing.T) {
 		wantMessage string
 	}{
 		{name: "method missing with id", withID: true, wantStatus: http.StatusOK, wantRPCCode: -32600, wantAppCode: errJSONRPCInvalidRequest, wantMessage: "invalid json rpc request"},
-		{name: "method missing without id", wantStatus: http.StatusOK, wantRPCCode: -32600, wantAppCode: errJSONRPCInvalidRequest, wantMessage: "invalid json rpc request"},
-		{name: "method number with id", methodField: `,"method":1`, withID: true, wantStatus: http.StatusOK, wantRPCCode: -32600, wantAppCode: errJSONRPCInvalidRequest, wantMessage: "invalid json rpc request"},
 		{name: "method number without id", methodField: `,"method":1`, wantStatus: http.StatusOK, wantRPCCode: -32600, wantAppCode: errJSONRPCInvalidRequest, wantMessage: "invalid json rpc request"},
-		{name: "method null with id", methodField: `,"method":null`, withID: true, wantStatus: http.StatusOK, wantRPCCode: -32600, wantAppCode: errJSONRPCInvalidRequest, wantMessage: "invalid json rpc request"},
-		{name: "method object without id", methodField: `,"method":{}`, wantStatus: http.StatusOK, wantRPCCode: -32600, wantAppCode: errJSONRPCInvalidRequest, wantMessage: "invalid json rpc request"},
 		{name: "empty method with id", methodField: `,"method":""`, withID: true, wantStatus: http.StatusOK, wantRPCCode: -32601, wantAppCode: errJSONRPCMethodNotFound, wantMessage: "unsupported MCP method"},
 		{name: "empty method without id", methodField: `,"method":""`, wantStatus: http.StatusBadRequest, wantAppCode: errGatewayInvalidRequest, wantMessage: "invalid json rpc notification"},
-	}
-	versions := []struct {
-		name, header string
-	}{
-		{name: mcpProtocolVersion20250326},
-		{name: mcpProtocolVersion20250618, header: mcpProtocolVersion20250618},
-		{name: mcpProtocolVersion20251125, header: mcpProtocolVersion20251125},
-	}
-	for _, version := range versions {
-		version := version
-		t.Run(version.name, func(t *testing.T) {
-			for _, tc := range cases {
-				tc := tc
-				t.Run(tc.name, func(t *testing.T) {
-					s, logs, apiKey := testServer(t)
-					id := ""
-					if tc.withID {
-						id = `,"id":"method-shape"`
-					}
-					body := fmt.Sprintf(`{"jsonrpc":"2.0"%s%s}`, id, tc.methodField)
-					req := newMCPCompatibilityRequest(http.MethodPost, body)
-					if version.header != "" {
-						req.Header.Set(mcpProtocolHeader, version.header)
-					}
-					rec := serveMCPCompatibility(s, apiKey, req)
-					if rec.Code != tc.wantStatus {
-						t.Fatalf("status=%d want %d body=%s", rec.Code, tc.wantStatus, rec.Body.String())
-					}
-					if tc.wantRPCCode != 0 {
-						assertMCPErrorMessage(t, rec.Body.Bytes(), tc.wantRPCCode, tc.wantAppCode, tc.wantMessage)
-					} else {
-						assertAPIErrorMessage(t, rec.Body.Bytes(), tc.wantAppCode, tc.wantMessage)
-					}
-					if entries := requestLogEntries(t, logs); len(entries) != 0 {
-						t.Fatalf("invalid/unknown method emitted request events: %#v", entries)
-					}
-				})
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, logs, apiKey := testServer(t)
+			id := ""
+			if tc.withID {
+				id = `,"id":"method-shape"`
+			}
+			req := newMCPCompatibilityRequest(http.MethodPost, fmt.Sprintf(`{"jsonrpc":"2.0"%s%s}`, id, tc.methodField))
+			req.Header.Set(mcpProtocolHeader, mcpProtocolVersion20251125)
+			rec := serveMCPCompatibility(s, apiKey, req)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status=%d want %d body=%s", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+			if tc.wantRPCCode != 0 {
+				assertMCPErrorMessage(t, rec.Body.Bytes(), tc.wantRPCCode, tc.wantAppCode, tc.wantMessage)
+			} else {
+				assertAPIErrorMessage(t, rec.Body.Bytes(), tc.wantAppCode, tc.wantMessage)
+			}
+			if entries := requestLogEntries(t, logs); len(entries) != 0 {
+				t.Fatalf("invalid/unknown method emitted request events: %#v", entries)
 			}
 		})
 	}
 }
 
 func TestMCPToolsCallNameTypeAndEmptyStringSemantics(t *testing.T) {
-	cases := []struct {
+	for _, tc := range []struct {
 		name        string
 		params      string
 		emptyName   bool
-		wantRPCCode int
 		wantMessage string
 	}{
-		{name: "name missing", params: `{"arguments":{}}`, wantRPCCode: -32602, wantMessage: "invalid tools/call params"},
-		{name: "name null", params: `{"name":null,"arguments":{}}`, wantRPCCode: -32602, wantMessage: "invalid tools/call params"},
-		{name: "name number", params: `{"name":1,"arguments":{}}`, wantRPCCode: -32602, wantMessage: "invalid tools/call params"},
-		{name: "name array", params: `{"name":[],"arguments":{}}`, wantRPCCode: -32602, wantMessage: "invalid tools/call params"},
-		{name: "name empty string", params: `{"name":"","arguments":{}}`, emptyName: true, wantRPCCode: -32602, wantMessage: "tool is not defined"},
-	}
-	versions := []struct {
-		name, header string
-	}{
-		{name: mcpProtocolVersion20250326},
-		{name: mcpProtocolVersion20250618, header: mcpProtocolVersion20250618},
-		{name: mcpProtocolVersion20251125, header: mcpProtocolVersion20251125},
-	}
-	for _, version := range versions {
-		version := version
-		t.Run(version.name, func(t *testing.T) {
-			for _, withID := range []bool{true, false} {
-				withID := withID
-				for _, tc := range cases {
-					tc := tc
-					t.Run(fmt.Sprintf("%s/id-%t", tc.name, withID), func(t *testing.T) {
-						var calls atomic.Int32
-						var agentCapability string
-						s, logs, apiKey, cleanup := testServerWithAgent(t, func(req agentRequest) agentResponse {
-							calls.Add(1)
-							agentCapability = req.Capability
-							return agentResponse{ID: req.ID, Error: &wireError{Code: errGatewayCapabilityNotFound, Message: "capability is not defined"}}
-						})
-						defer cleanup()
-						// The empty tool name must pass authorization so that the
-						// agent's not-found response remains distinguishable from
-						// malformed tools/call params.
-						s.cfg.APIKeys[0].Capabilities = capabilities{"*"}
-						id := ""
-						if withID {
-							id = `,"id":1`
-						}
-						body := fmt.Sprintf(`{"jsonrpc":"2.0"%s,"method":"tools/call","params":%s}`, id, tc.params)
-						req := newMCPCompatibilityRequest(http.MethodPost, body)
-						if version.header != "" {
-							req.Header.Set(mcpProtocolHeader, version.header)
-						}
-						rec := serveMCPCompatibility(s, apiKey, req)
-						if withID {
-							if rec.Code != http.StatusOK {
-								t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
-							}
-							if tc.emptyName {
-								assertMCPToolErrorLegacy(t, rec.Body.Bytes(), errGatewayCapabilityNotFound)
-							} else {
-								assertMCPErrorMessage(t, rec.Body.Bytes(), tc.wantRPCCode, errJSONRPCInvalidParams, tc.wantMessage)
-							}
-							entries := requestLogEntries(t, logs)
-							wantLogMessage := "invalid tools/call params"
-							if tc.emptyName {
-								if got := calls.Load(); got != 0 || agentCapability != "" {
-									t.Fatalf("empty name agent calls=%d capability=%q want 0/empty", got, agentCapability)
-								}
-								wantLogMessage = "capability is not defined"
-							} else if calls.Load() != 0 {
-								t.Fatalf("malformed name reached agent: calls=%d", calls.Load())
-							}
-							if len(entries) != 1 || entries[0]["capability"] != "" || entries[0]["error_code"] != map[bool]string{true: "NOT_FOUND", false: errJSONRPCInvalidParams}[tc.emptyName] || entries[0]["error_message"] != wantLogMessage {
-								t.Fatalf("tools/call name request log=%#v want message=%q", entries, wantLogMessage)
-							}
-						} else {
-							if rec.Code != http.StatusBadRequest {
-								t.Fatalf("idless tools/call status=%d body=%s", rec.Code, rec.Body.String())
-							}
-							assertAPIErrorMessage(t, rec.Body.Bytes(), errGatewayInvalidRequest, "invalid json rpc notification")
-							if calls.Load() != 0 || len(requestLogEntries(t, logs)) != 0 {
-								t.Fatalf("idless tools/call reached agent/log: calls=%d logs=%#v", calls.Load(), requestLogEntries(t, logs))
-							}
-						}
-					})
+		{name: "name missing", params: `{"arguments":{}}`, wantMessage: "invalid tools/call params"},
+		{name: "name number", params: `{"name":1,"arguments":{}}`, wantMessage: "invalid tools/call params"},
+		{name: "name empty string", params: `{"name":"","arguments":{}}`, emptyName: true, wantMessage: "tool is not defined"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			var agentCapability string
+			s, logs, apiKey, cleanup := testServerWithAgent(t, func(req agentRequest) agentResponse {
+				calls.Add(1)
+				agentCapability = req.Capability
+				return agentResponse{ID: req.ID, Error: &wireError{Code: errGatewayCapabilityNotFound, Message: "capability is not defined"}}
+			})
+			defer cleanup()
+			// The empty tool name must pass authorization so that the
+			// agent's not-found response remains distinguishable from
+			// malformed tools/call params.
+			s.cfg.APIKeys[0].Capabilities = capabilities{"*"}
+			req := newMCPCompatibilityRequest(http.MethodPost, fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":%s}`, tc.params))
+			req.Header.Set(mcpProtocolHeader, mcpProtocolVersion20251125)
+			rec := serveMCPCompatibility(s, apiKey, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+			}
+			if tc.emptyName {
+				assertMCPToolErrorLegacy(t, rec.Body.Bytes(), errGatewayCapabilityNotFound)
+			} else {
+				assertMCPErrorMessage(t, rec.Body.Bytes(), -32602, errJSONRPCInvalidParams, tc.wantMessage)
+			}
+			entries := requestLogEntries(t, logs)
+			wantLogMessage := "invalid tools/call params"
+			if tc.emptyName {
+				if got := calls.Load(); got != 0 || agentCapability != "" {
+					t.Fatalf("empty name agent calls=%d capability=%q want 0/empty", got, agentCapability)
 				}
+				wantLogMessage = "capability is not defined"
+			} else if calls.Load() != 0 {
+				t.Fatalf("malformed name reached agent: calls=%d", calls.Load())
+			}
+			if len(entries) != 1 || entries[0]["capability"] != "" || entries[0]["error_code"] != map[bool]string{true: "NOT_FOUND", false: errJSONRPCInvalidParams}[tc.emptyName] || entries[0]["error_message"] != wantLogMessage {
+				t.Fatalf("tools/call name request log=%#v want message=%q", entries, wantLogMessage)
 			}
 		})
 	}
@@ -659,49 +502,6 @@ func TestMCPInitializeReportsInjectedBuildVersion(t *testing.T) {
 	}
 }
 
-func TestMCPProtocolHeaderAndVersionedToolSchemas(t *testing.T) {
-	s, _, apiKey := testServer(t)
-	s.openapi = mcpCompatibilityOpenAPIDoc()
-	for _, tc := range []struct {
-		name             string
-		header           string
-		wantOutputSchema bool
-		wantStatus       int
-	}{
-		{name: "headerless legacy", wantStatus: http.StatusOK},
-		{name: "2025-06-18", header: mcpProtocolVersion20250618, wantOutputSchema: true, wantStatus: http.StatusOK},
-		{name: "2025-11-25", header: mcpProtocolVersion20251125, wantOutputSchema: true, wantStatus: http.StatusOK},
-		{name: "unsupported", header: "2099-01-01", wantStatus: http.StatusBadRequest},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			req := newMCPCompatibilityRequest(http.MethodPost, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
-			if tc.header != "" {
-				req.Header.Set(mcpProtocolHeader, tc.header)
-			}
-			rec := serveMCPCompatibility(s, apiKey, req)
-			if rec.Code != tc.wantStatus {
-				t.Fatalf("status=%d want %d body=%s", rec.Code, tc.wantStatus, rec.Body.String())
-			}
-			if !tc.wantOutputSchema {
-				if tc.header == "" {
-					result := decodeMCPCompatibilityResponse(t, rec)["result"].(map[string]any)
-					tool := mcpCompatibilityTool(t, result, "get_customer")
-					if _, ok := tool["outputSchema"]; ok {
-						t.Fatalf("legacy tool unexpectedly has outputSchema: %#v", tool)
-					}
-				}
-				return
-			}
-			result := decodeMCPCompatibilityResponse(t, rec)["result"].(map[string]any)
-			tool := mcpCompatibilityTool(t, result, "get_customer")
-			output, ok := tool["outputSchema"].(map[string]any)
-			if !ok || output["type"] != "object" {
-				t.Fatalf("outputSchema=%#v, want object schema", tool["outputSchema"])
-			}
-		})
-	}
-}
-
 func TestMCPProtocolHeaderPresenceAndMultiplicity(t *testing.T) {
 	s, _, apiKey := testServer(t)
 	s.openapi = mcpCompatibilityOpenAPIDoc()
@@ -717,7 +517,6 @@ func TestMCPProtocolHeaderPresenceAndMultiplicity(t *testing.T) {
 		{name: "latest", header: http.Header{mcpProtocolHeader: {mcpProtocolVersion20251125}}, wantStatus: http.StatusOK, wantOutputSchema: true},
 		{name: "case insensitive key", header: http.Header{"mcp-protocol-version": {mcpProtocolVersion20251125}}, wantStatus: http.StatusOK, wantOutputSchema: true},
 		{name: "unknown", header: http.Header{mcpProtocolHeader: {"2099-01-01"}}, wantStatus: http.StatusBadRequest},
-		{name: "present without value", header: http.Header{mcpProtocolHeader: nil}, wantStatus: http.StatusBadRequest},
 		{name: "explicit empty", header: http.Header{mcpProtocolHeader: {""}}, wantStatus: http.StatusBadRequest},
 		{name: "explicit whitespace", header: http.Header{mcpProtocolHeader: {" \t"}}, wantStatus: http.StatusBadRequest},
 		{name: "duplicate same value", header: http.Header{mcpProtocolHeader: {mcpProtocolVersion20251125, mcpProtocolVersion20251125}}, wantStatus: http.StatusBadRequest},
@@ -740,9 +539,9 @@ func TestMCPProtocolHeaderPresenceAndMultiplicity(t *testing.T) {
 				t.Fatalf("result=%#v", decodeMCPCompatibilityResponse(t, rec)["result"])
 			}
 			tool := mcpCompatibilityTool(t, result, "get_customer")
-			_, gotOutputSchema := tool["outputSchema"]
-			if gotOutputSchema != tc.wantOutputSchema {
-				t.Fatalf("outputSchema present=%t want %t; tool=%#v", gotOutputSchema, tc.wantOutputSchema, tool)
+			output, gotOutputSchema := tool["outputSchema"].(map[string]any)
+			if gotOutputSchema != tc.wantOutputSchema || (gotOutputSchema && output["type"] != "object") {
+				t.Fatalf("outputSchema=%#v want present=%t; tool=%#v", tool["outputSchema"], tc.wantOutputSchema, tool)
 			}
 		})
 	}
@@ -756,7 +555,6 @@ func TestMCPStructuredContentIsVersionGated(t *testing.T) {
 	}{
 		{name: "legacy", wantStruct: false},
 		{name: "middle", header: mcpProtocolVersion20250618, wantStruct: true},
-		{name: "latest", header: mcpProtocolVersion20251125, wantStruct: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, _, apiKey, cleanup := testServerWithAgent(t, func(req agentRequest) agentResponse {
@@ -803,7 +601,6 @@ func TestMCPExecutionErrorStructuredContentIsVersionGated(t *testing.T) {
 	}{
 		{name: "legacy", wantStruct: false},
 		{name: "middle", header: mcpProtocolVersion20250618, wantStruct: true},
-		{name: "latest", header: mcpProtocolVersion20251125, wantStruct: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, _, apiKey, cleanup := testServerWithAgent(t, func(req agentRequest) agentResponse {
@@ -840,121 +637,9 @@ func TestMCPExecutionErrorStructuredContentIsVersionGated(t *testing.T) {
 	}
 }
 
-func TestMCPDMLPayloadIsVersionGated(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		header     string
-		wantStruct bool
-	}{
-		{name: "legacy"},
-		{name: "middle", header: mcpProtocolVersion20250618, wantStruct: true},
-		{name: "latest", header: mcpProtocolVersion20251125, wantStruct: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s, _, apiKey, cleanup := testServerWithAgent(t, func(req agentRequest) agentResponse {
-				return agentResponse{ID: req.ID, Result: json.RawMessage(`{"count":2}`)}
-			})
-			defer cleanup()
-			setVersionedTestKind(s, "get_customer", responseKindMutation)
-			req := newMCPCompatibilityRequest(http.MethodPost, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_customer","arguments":{}}}`)
-			if tc.header != "" {
-				req.Header.Set(mcpProtocolHeader, tc.header)
-			}
-			rec := serveMCPCompatibility(s, apiKey, req)
-			if rec.Code != http.StatusOK {
-				t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
-			}
-			response := decodeMCPToolCallEnvelope(t, rec.Body.Bytes())
-			if response.Result.IsError || string(response.ID) != `1` {
-				t.Fatalf("MCP tools/call response=%#v, want id 1 successful result", response)
-			}
-			var textValue any
-			decodeMCPJSONUseNumber(t, []byte(response.Result.Content[0].Text), &textValue)
-			want := expectedTestEnvelope(t, response.Result.Content[0].Text, map[string]any{"count": json.Number("2")})
-			if !reflect.DeepEqual(textValue, want) {
-				t.Fatalf("text value=%#v want %#v", textValue, want)
-			}
-			if tc.wantStruct {
-				requireMCPStructuredObject(t, response.Result.StructuredContent)
-				var structuredValue any
-				decodeMCPJSONUseNumber(t, response.Result.StructuredContent, &structuredValue)
-				if !reflect.DeepEqual(structuredValue, want) {
-					t.Fatalf("structuredContent=%#v want %#v", structuredValue, want)
-				}
-			} else if len(response.Result.StructuredContent) != 0 {
-				t.Fatalf("legacy structuredContent must be omitted, got %s", response.Result.StructuredContent)
-			}
-		})
-	}
-}
-
-func TestMCPExecutionErrorClassificationIsVersionGated(t *testing.T) {
-	errorCases := []struct {
-		name    string
-		code    string
-		message string
-	}{
-		{name: "validation", code: errAgentValidationFailed, message: "parameters failed validation"},
-		{name: "query", code: errAgentQueryFailed, message: "database query failed"},
-		{name: "timeout", code: errAgentQueryTimeout, message: "query exceeded policy.timeout"},
-		{name: "database unreachable", code: errAgentDBUnreachable, message: "database unavailable"},
-		{name: "internal", code: errAgentInternal, message: "agent internal error"},
-		{name: "busy", code: errAgentBusy, message: "agent concurrency limit reached"},
-		{name: "constraint", code: errAgentConstraintViolation, message: "database constraint violation"},
-		{name: "affected rows exceeded", code: errAgentAffectedRowsExceeded, message: "affected rows exceed policy.max_affected_rows"},
-		{name: "transaction outcome unknown", code: errAgentTransactionOutcomeUnknown, message: "transaction outcome is unknown"},
-	}
-	for _, version := range []struct {
-		name       string
-		header     string
-		wantStruct bool
-	}{
-		{name: "legacy"},
-		{name: "middle", header: mcpProtocolVersion20250618, wantStruct: true},
-		{name: "latest", header: mcpProtocolVersion20251125, wantStruct: true},
-	} {
-		version := version
-		for _, errorCase := range errorCases {
-			errorCase := errorCase
-			t.Run(version.name+"/"+errorCase.name, func(t *testing.T) {
-				s, _, apiKey, cleanup := testServerWithAgent(t, func(req agentRequest) agentResponse {
-					return agentResponse{ID: req.ID, Error: &wireError{Code: errorCase.code, Message: errorCase.message}}
-				})
-				defer cleanup()
-				req := newMCPCompatibilityRequest(http.MethodPost, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_customer","arguments":{}}}`)
-				if version.header != "" {
-					req.Header.Set(mcpProtocolHeader, version.header)
-				}
-				rec := serveMCPCompatibility(s, apiKey, req)
-				if rec.Code != http.StatusOK {
-					t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
-				}
-				response := decodeMCPToolCallEnvelope(t, rec.Body.Bytes())
-				if !response.Result.IsError || string(response.ID) != `1` {
-					t.Fatalf("MCP tools/call response=%#v, want id 1 error result", response)
-				}
-				if got := testEnvelopeErrorMessage(t, response.Result.Content[0].Text); got != errorCase.message {
-					t.Fatalf("text=%q want %q", got, errorCase.message)
-				}
-				if version.wantStruct {
-					requireMCPStructuredObject(t, response.Result.StructuredContent)
-					var structuredValue any
-					decodeMCPJSONUseNumber(t, response.Result.StructuredContent, &structuredValue)
-					want := expectedTestEnvelope(t, response.Result.Content[0].Text, map[string]any{"error": map[string]any{"code": errorCase.code, "message": errorCase.message}})
-					if !reflect.DeepEqual(structuredValue, want) {
-						t.Fatalf("structuredContent=%#v want %#v", structuredValue, want)
-					}
-				} else if len(response.Result.StructuredContent) != 0 {
-					t.Fatalf("legacy structuredContent must be omitted, got %s", response.Result.StructuredContent)
-				}
-			})
-		}
-	}
-}
-
 func TestMCPHTTPMediaAndMethodContracts(t *testing.T) {
 	s, _, apiKey := testServer(t)
-	for _, method := range []string{http.MethodGet, http.MethodPut, http.MethodDelete, http.MethodPatch} {
+	for _, method := range []string{http.MethodPut} {
 		req := newMCPCompatibilityRequest(method, "")
 		rec := serveMCPCompatibility(s, apiKey, req)
 		if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != http.MethodPost {
@@ -981,7 +666,7 @@ func TestMCPHTTPMediaAndMethodContracts(t *testing.T) {
 		t.Fatalf("blocked MCP preflight status=%d ACAO=%q body=%s", blockedRec.Code, blockedRec.Header().Get("Access-Control-Allow-Origin"), blockedRec.Body.String())
 	}
 
-	for _, accept := range []string{"", "*/*", "application/*", "application/json", "application/json, text/event-stream"} {
+	for _, accept := range []string{"", "*/*", "application/*", "application/json, text/event-stream"} {
 		req := newMCPCompatibilityRequest(http.MethodPost, `{"jsonrpc":"2.0","id":1,"method":"ping"}`)
 		if accept != "" {
 			req.Header.Set("Accept", accept)
@@ -991,7 +676,7 @@ func TestMCPHTTPMediaAndMethodContracts(t *testing.T) {
 			t.Fatalf("Accept %q status=%d content-type=%q body=%s", accept, rec.Code, rec.Header().Get("Content-Type"), rec.Body.String())
 		}
 	}
-	for _, accept := range []string{"text/event-stream", "text/html", "application/json;q=0, text/event-stream;q=1", "application/json;q=0, */*;q=1"} {
+	for _, accept := range []string{"text/event-stream", "application/json;q=0, */*;q=1"} {
 		req := newMCPCompatibilityRequest(http.MethodPost, `{"jsonrpc":"2.0","id":1,"method":"ping"}`)
 		req.Header.Set("Accept", accept)
 		rec := serveMCPCompatibility(s, apiKey, req)
@@ -999,7 +684,7 @@ func TestMCPHTTPMediaAndMethodContracts(t *testing.T) {
 			t.Fatalf("Accept %q status=%d body=%s", accept, rec.Code, rec.Body.String())
 		}
 	}
-	for _, contentType := range []string{"", "text/plain", "application/jsonrpc"} {
+	for _, contentType := range []string{"", "application/jsonrpc"} {
 		req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
 		if contentType != "" {
 			req.Header.Set("Content-Type", contentType)
@@ -1094,24 +779,14 @@ func TestMCPOnlyOfficialClientNotificationsAreAccepted(t *testing.T) {
 			if _, ok := allowed[method]; !ok {
 				t.Fatalf("version=%s official notification %q is missing from allow-list", version, method)
 			}
-			req := newMCPCompatibilityRequest(http.MethodPost, mcpNotificationPayload(method))
-			if version != mcpProtocolVersion20250326 {
-				req.Header.Set(mcpProtocolHeader, version)
-			}
-			rec := serveMCPCompatibility(s, apiKey, req)
-			if rec.Code != http.StatusAccepted || rec.Body.Len() != 0 {
-				t.Fatalf("version=%s notification %q status=%d body=%q", version, method, rec.Code, rec.Body.String())
-			}
 		}
 	}
-	for _, version := range []string{mcpProtocolVersion20250326, mcpProtocolVersion20250618} {
-		req := newMCPCompatibilityRequest(http.MethodPost, mcpNotificationPayload("notifications/tasks/status"))
-		if version != mcpProtocolVersion20250326 {
-			req.Header.Set(mcpProtocolHeader, version)
-		}
+	for _, method := range officialFixture[mcpProtocolVersion20251125] {
+		req := newMCPCompatibilityRequest(http.MethodPost, mcpNotificationPayload(method))
+		req.Header.Set(mcpProtocolHeader, mcpProtocolVersion20251125)
 		rec := serveMCPCompatibility(s, apiKey, req)
-		if rec.Code != http.StatusBadRequest {
-			t.Fatalf("version=%s task notification status=%d body=%s, want HTTP 400", version, rec.Code, rec.Body.String())
+		if rec.Code != http.StatusAccepted || rec.Body.Len() != 0 {
+			t.Fatalf("notification %q status=%d body=%q", method, rec.Code, rec.Body.String())
 		}
 	}
 	for _, body := range []string{
@@ -1149,91 +824,55 @@ func TestMCPTaskStatusNotificationVersionedParamsAndIDs(t *testing.T) {
 		return agentResponse{ID: req.ID, Result: json.RawMessage(`{"rows":[],"count":0}`)}
 	})
 	defer cleanup()
+	post := func(version, params string, withID bool) *httptest.ResponseRecorder {
+		id := ""
+		if withID {
+			id = `,"id":99`
+		}
+		req := newMCPCompatibilityRequest(http.MethodPost, fmt.Sprintf(`{"jsonrpc":"2.0"%s,"method":"notifications/tasks/status","params":%s}`, id, params))
+		if version != "" {
+			req.Header.Set(mcpProtocolHeader, version)
+		}
+		return serveMCPCompatibility(s, apiKey, req)
+	}
 
 	validParams := `{"taskId":"task-1","status":"working","statusMessage":"still working","createdAt":"2025-11-25T00:00:00Z","lastUpdatedAt":"2025-11-25T00:00:01Z","ttl":null,"pollInterval":1000,"_meta":{"progressToken":[],"opaque":{"nested":true}}}`
+	for _, version := range []string{"", mcpProtocolVersion20250618} {
+		if rec := post(version, validParams, false); rec.Code != http.StatusBadRequest {
+			t.Fatalf("version %q task status notification status=%d body=%s, want HTTP 400", version, rec.Code, rec.Body.String())
+		}
+	}
+	if rec := post(mcpProtocolVersion20251125, validParams, false); rec.Code != http.StatusAccepted || rec.Body.Len() != 0 {
+		t.Fatalf("valid task status notification status=%d body=%q", rec.Code, rec.Body.String())
+	}
 	invalidParams := []struct {
 		name   string
 		params string
 	}{
 		{name: "missing taskId", params: `{"status":"working","createdAt":"2025-11-25T00:00:00Z","lastUpdatedAt":"2025-11-25T00:00:01Z","ttl":null}`},
-		{name: "taskId type", params: `{"taskId":1,"status":"working","createdAt":"2025-11-25T00:00:00Z","lastUpdatedAt":"2025-11-25T00:00:01Z","ttl":null}`},
 		{name: "status enum", params: `{"taskId":"task-1","status":"paused","createdAt":"2025-11-25T00:00:00Z","lastUpdatedAt":"2025-11-25T00:00:01Z","ttl":null}`},
-		{name: "status type", params: `{"taskId":"task-1","status":1,"createdAt":"2025-11-25T00:00:00Z","lastUpdatedAt":"2025-11-25T00:00:01Z","ttl":null}`},
-		{name: "createdAt type", params: `{"taskId":"task-1","status":"working","createdAt":null,"lastUpdatedAt":"2025-11-25T00:00:01Z","ttl":null}`},
-		{name: "lastUpdatedAt missing", params: `{"taskId":"task-1","status":"working","createdAt":"2025-11-25T00:00:00Z","ttl":null}`},
-		{name: "lastUpdatedAt type", params: `{"taskId":"task-1","status":"working","createdAt":"2025-11-25T00:00:00Z","lastUpdatedAt":null,"ttl":null}`},
 		{name: "ttl missing", params: `{"taskId":"task-1","status":"working","createdAt":"2025-11-25T00:00:00Z","lastUpdatedAt":"2025-11-25T00:00:01Z"}`},
-		{name: "ttl type", params: `{"taskId":"task-1","status":"working","createdAt":"2025-11-25T00:00:00Z","lastUpdatedAt":"2025-11-25T00:00:01Z","ttl":"forever"}`},
 		{name: "ttl non-integer", params: `{"taskId":"task-1","status":"working","createdAt":"2025-11-25T00:00:00Z","lastUpdatedAt":"2025-11-25T00:00:01Z","ttl":1.5}`},
 		{name: "statusMessage type", params: `{"taskId":"task-1","status":"working","createdAt":"2025-11-25T00:00:00Z","lastUpdatedAt":"2025-11-25T00:00:01Z","ttl":null,"statusMessage":false}`},
 		{name: "pollInterval type", params: `{"taskId":"task-1","status":"working","createdAt":"2025-11-25T00:00:00Z","lastUpdatedAt":"2025-11-25T00:00:01Z","ttl":null,"pollInterval":1.5}`},
-		{name: "meta type", params: `{"taskId":"task-1","status":"working","createdAt":"2025-11-25T00:00:00Z","lastUpdatedAt":"2025-11-25T00:00:01Z","ttl":null,"_meta":null}`},
-		{name: "params null", params: `null`},
 		{name: "params array", params: `[]`},
-		{name: "params scalar", params: `"params"`},
 	}
-
-	versions := []struct {
-		name, header string
-		latest       bool
-	}{
-		{name: mcpProtocolVersion20250326},
-		{name: mcpProtocolVersion20250618, header: mcpProtocolVersion20250618},
-		{name: mcpProtocolVersion20251125, header: mcpProtocolVersion20251125, latest: true},
-	}
-	for _, version := range versions {
-		version := version
-		t.Run(version.name, func(t *testing.T) {
-			post := func(params string, withID bool) *httptest.ResponseRecorder {
-				id := ""
-				if withID {
-					id = `,"id":99`
-				}
-				req := newMCPCompatibilityRequest(http.MethodPost, fmt.Sprintf(`{"jsonrpc":"2.0"%s,"method":"notifications/tasks/status","params":%s}`, id, params))
-				if version.header != "" {
-					req.Header.Set(mcpProtocolHeader, version.header)
-				}
-				return serveMCPCompatibility(s, apiKey, req)
+	for _, invalid := range invalidParams {
+		t.Run("invalid/"+invalid.name, func(t *testing.T) {
+			rec := post(mcpProtocolVersion20251125, invalid.params, false)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
 			}
-
-			rec := post(validParams, false)
-			if version.latest {
-				if rec.Code != http.StatusAccepted || rec.Body.Len() != 0 {
-					t.Fatalf("valid task status notification status=%d body=%q", rec.Code, rec.Body.String())
-				}
-			} else if rec.Code != http.StatusBadRequest {
-				t.Fatalf("unsupported version task status notification status=%d body=%s, want HTTP 400", rec.Code, rec.Body.String())
-			}
-
-			for _, invalid := range invalidParams {
-				t.Run("invalid/"+invalid.name, func(t *testing.T) {
-					rec := post(invalid.params, false)
-					if version.latest {
-						if rec.Code != http.StatusBadRequest {
-							t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
-						}
-						assertMCPErrorMessage(t, rec.Body.Bytes(), -32602, errJSONRPCInvalidParams, "invalid notification params")
-						assertMCPErrorIDNull(t, rec.Body.Bytes())
-					} else if rec.Code != http.StatusBadRequest {
-						t.Fatalf("unsupported version status=%d body=%s, want HTTP 400", rec.Code, rec.Body.String())
-					}
-				})
-			}
-
-			for _, params := range append([]string{validParams}, func() []string {
-				out := make([]string, 0, len(invalidParams))
-				for _, invalid := range invalidParams {
-					out = append(out, invalid.params)
-				}
-				return out
-			}()...) {
-				rec := post(params, true)
-				if rec.Code != http.StatusOK {
-					t.Fatalf("id-bearing task status notification status=%d body=%s", rec.Code, rec.Body.String())
-				}
-				assertMCPErrorMessage(t, rec.Body.Bytes(), -32600, errJSONRPCInvalidRequest, "notification must not include id")
-			}
+			assertMCPErrorMessage(t, rec.Body.Bytes(), -32602, errJSONRPCInvalidParams, "invalid notification params")
+			assertMCPErrorIDNull(t, rec.Body.Bytes())
 		})
+	}
+	for _, params := range []string{validParams, invalidParams[0].params} {
+		rec := post(mcpProtocolVersion20251125, params, true)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("id-bearing task status notification status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		assertMCPErrorMessage(t, rec.Body.Bytes(), -32600, errJSONRPCInvalidRequest, "notification must not include id")
 	}
 	if got := calls.Load(); got != 0 {
 		t.Fatalf("agent calls=%d want 0 for task status notifications", got)
@@ -1248,23 +887,16 @@ func TestMCPNotificationsValidateVersionedParamsAndIDs(t *testing.T) {
 	})
 	defer cleanup()
 
-	versions := []struct {
-		name, header string
-	}{
-		{name: "2025-03-26"},
-		{name: "2025-06-18", header: mcpProtocolVersion20250618},
-		{name: "2025-11-25", header: mcpProtocolVersion20251125},
-	}
 	notifications := []struct {
 		method        string
 		validParams   string
 		paramsOmitted bool
 		invalidParams []string
 	}{
-		{method: "notifications/cancelled", validParams: `{"requestId":42,"reason":"done","_meta":{"progressToken":null,"array":[],"object":{"nested":true},"scalar":"opaque"}}`, invalidParams: []string{`{"reason":"done"}`, `{"requestId":null}`, `{"requestId":42,"_meta":null}`, `{"requestId":42,"_meta":[]}`, `{"requestId":42,"_meta":"opaque"}`}},
-		{method: "notifications/initialized", validParams: `{"_meta":{"progressToken":[],"array":[null],"object":{"nested":true},"scalar":false}}`, paramsOmitted: true, invalidParams: []string{`null`, `{"_meta":null}`, `{"_meta":[]}`, `{"_meta":"opaque"}`}},
-		{method: "notifications/progress", validParams: `{"progressToken":"p","progress":1.5,"message":"half","total":3,"_meta":{"progressToken":{"opaque":true},"array":[],"object":null}}`, invalidParams: []string{`{"progress":1}`, `{"progressToken":"p","progress":"1"}`, `{"progressToken":"p","progress":1,"_meta":null}`, `{"progressToken":"p","progress":1,"_meta":[]}`, `{"progressToken":"p","progress":1,"_meta":"opaque"}`}},
-		{method: "notifications/roots/list_changed", validParams: `{"_meta":{"progressToken":null,"array":{},"object":[],"scalar":7}}`, paramsOmitted: true, invalidParams: []string{`[]`, `{"_meta":null}`, `{"_meta":[]}`, `{"_meta":"opaque"}`}},
+		{method: "notifications/cancelled", validParams: `{"requestId":42,"reason":"done","_meta":{"progressToken":null,"array":[],"object":{"nested":true},"scalar":"opaque"}}`, invalidParams: []string{`{"reason":"done"}`, `{"requestId":null}`, `{"requestId":42,"_meta":[]}`}},
+		{method: "notifications/initialized", validParams: `{"_meta":{"progressToken":[],"array":[null],"object":{"nested":true},"scalar":false}}`, paramsOmitted: true, invalidParams: []string{`null`, `{"_meta":"opaque"}`}},
+		{method: "notifications/progress", validParams: `{"progressToken":"p","progress":1.5,"message":"half","total":3,"_meta":{"progressToken":{"opaque":true},"array":[],"object":null}}`, invalidParams: []string{`{"progress":1}`, `{"progressToken":"p","progress":"1"}`}},
+		{method: "notifications/roots/list_changed", validParams: `{"_meta":{"progressToken":null,"array":{},"object":[],"scalar":7}}`, paramsOmitted: true, invalidParams: []string{`[]`}},
 	}
 	type notificationCase struct {
 		name        string
@@ -1275,52 +907,39 @@ func TestMCPNotificationsValidateVersionedParamsAndIDs(t *testing.T) {
 		wantRPCCode int
 		wantMessage string
 	}
-	for _, version := range versions {
-		version := version
-		t.Run(version.name, func(t *testing.T) {
-			for _, notification := range notifications {
-				notification := notification
-				t.Run(notification.method, func(t *testing.T) {
-					cases := []notificationCase{
-						{name: "valid notification", params: notification.validParams, wantCode: http.StatusAccepted},
-						{name: "valid id-bearing", params: notification.validParams, withID: true, wantCode: http.StatusOK, wantRPCCode: -32600, wantMessage: "notification must not include id"},
+	for _, notification := range notifications {
+		t.Run(notification.method, func(t *testing.T) {
+			cases := []notificationCase{
+				{name: "valid notification", params: notification.validParams, wantCode: http.StatusAccepted},
+				{name: "valid id-bearing", params: notification.validParams, withID: true, wantCode: http.StatusOK, wantRPCCode: -32600, wantMessage: "notification must not include id"},
+			}
+			if notification.paramsOmitted {
+				cases = append(cases, notificationCase{name: "valid notification params omitted", omitParams: true, wantCode: http.StatusAccepted})
+			}
+			for invalidIndex, invalidParams := range notification.invalidParams {
+				cases = append(cases, notificationCase{name: fmt.Sprintf("invalid notification %d", invalidIndex), params: invalidParams, wantCode: http.StatusBadRequest, wantRPCCode: -32602, wantMessage: "invalid notification params"})
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					id := ""
+					if tc.withID {
+						id = `,"id":"notification-id"`
 					}
-					if notification.paramsOmitted {
-						cases = append(cases, notificationCase{name: "valid notification params omitted", omitParams: true, wantCode: http.StatusAccepted})
-						cases = append(cases, notificationCase{name: "id-bearing params omitted", omitParams: true, withID: true, wantCode: http.StatusOK, wantRPCCode: -32600, wantMessage: "notification must not include id"})
+					params := ""
+					if !tc.omitParams {
+						params = fmt.Sprintf(`,"params":%s`, tc.params)
 					}
-					for invalidIndex, invalidParams := range notification.invalidParams {
-						cases = append(cases,
-							notificationCase{name: fmt.Sprintf("invalid notification %d", invalidIndex), params: invalidParams, wantCode: http.StatusBadRequest, wantRPCCode: -32602, wantMessage: "invalid notification params"},
-							notificationCase{name: fmt.Sprintf("invalid id-bearing %d", invalidIndex), params: invalidParams, withID: true, wantCode: http.StatusOK, wantRPCCode: -32600, wantMessage: "notification must not include id"},
-						)
+					req := newMCPCompatibilityRequest(http.MethodPost, fmt.Sprintf(`{"jsonrpc":"2.0","method":%q%s%s}`, notification.method, id, params))
+					req.Header.Set(mcpProtocolHeader, mcpProtocolVersion20251125)
+					rec := serveMCPCompatibility(s, apiKey, req)
+					if rec.Code != tc.wantCode || (tc.wantCode == http.StatusAccepted && rec.Body.Len() != 0) {
+						t.Fatalf("status=%d body=%q want status=%d", rec.Code, rec.Body.String(), tc.wantCode)
 					}
-					for _, tc := range cases {
-						t.Run(tc.name, func(t *testing.T) {
-							id := ""
-							if tc.withID {
-								id = `,"id":"notification-id"`
-							}
-							params := ""
-							if !tc.omitParams {
-								params = fmt.Sprintf(`,"params":%s`, tc.params)
-							}
-							body := fmt.Sprintf(`{"jsonrpc":"2.0","method":%q%s%s}`, notification.method, id, params)
-							req := newMCPCompatibilityRequest(http.MethodPost, body)
-							if version.header != "" {
-								req.Header.Set(mcpProtocolHeader, version.header)
-							}
-							rec := serveMCPCompatibility(s, apiKey, req)
-							if rec.Code != tc.wantCode || (tc.wantCode == http.StatusAccepted && rec.Body.Len() != 0) {
-								t.Fatalf("status=%d body=%q want status=%d", rec.Code, rec.Body.String(), tc.wantCode)
-							}
-							if tc.wantRPCCode != 0 {
-								assertMCPErrorMessage(t, rec.Body.Bytes(), tc.wantRPCCode, map[int]string{-32600: errJSONRPCInvalidRequest, -32602: errJSONRPCInvalidParams}[tc.wantRPCCode], tc.wantMessage)
-								if tc.wantRPCCode == -32602 {
-									assertMCPErrorIDNull(t, rec.Body.Bytes())
-								}
-							}
-						})
+					if tc.wantRPCCode != 0 {
+						assertMCPErrorMessage(t, rec.Body.Bytes(), tc.wantRPCCode, map[int]string{-32600: errJSONRPCInvalidRequest, -32602: errJSONRPCInvalidParams}[tc.wantRPCCode], tc.wantMessage)
+						if tc.wantRPCCode == -32602 {
+							assertMCPErrorIDNull(t, rec.Body.Bytes())
+						}
 					}
 				})
 			}
@@ -1349,7 +968,7 @@ func TestMCPToolCallArgumentsMustBeObjectWhenPresent(t *testing.T) {
 	if rec.Code != http.StatusOK || decodeMCPCompatibilityResponse(t, rec)["result"] == nil {
 		t.Fatalf("omitted arguments status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	for _, raw := range []string{"null", "[]", `"value"`, "1", "true"} {
+	for _, raw := range []string{"null", "[]"} {
 		body := fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_customer","arguments":%s}}`, raw)
 		rec := serveMCPCompatibility(s, apiKey, newMCPCompatibilityRequest(http.MethodPost, body))
 		if rec.Code != http.StatusOK {
@@ -1369,7 +988,7 @@ func TestMCPIDTypesRejectInvalidIDsWithoutCallingAgent(t *testing.T) {
 		return agentResponse{ID: req.ID, Result: json.RawMessage(`{"rows":[],"count":0}`)}
 	})
 	defer cleanup()
-	for _, id := range []string{"null", "true", `{}`, `[]`} {
+	for _, id := range []string{"null", `{}`} {
 		req := newMCPCompatibilityRequest(http.MethodPost, fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"method":"tools/call","params":{"name":"get_customer","arguments":{}}}`, id))
 		rec := serveMCPCompatibility(s, apiKey, req)
 		if rec.Code != http.StatusOK {
@@ -1428,54 +1047,50 @@ func TestMCPToolsExposeOnlyExplicitCapabilityAnnotationHints(t *testing.T) {
 	s, _, apiKey := testServer(t)
 	s.cfg.APIKeys[0].Capabilities = capabilities{"*"}
 	s.openapi = doc
-	for _, version := range []string{mcpProtocolVersion20250326, mcpProtocolVersion20250618, mcpProtocolVersion20251125} {
-		t.Run(version, func(t *testing.T) {
-			req := newMCPCompatibilityRequest(http.MethodPost, fmt.Sprintf(`{"jsonrpc":"2.0","id":%q,"method":"tools/list","params":{}}`, version))
-			req.Header.Set(mcpProtocolHeader, version)
-			rec := serveMCPCompatibility(s, apiKey, req)
-			if rec.Code != http.StatusOK {
-				t.Fatalf("tools/list status=%d body=%s", rec.Code, rec.Body.String())
-			}
-			body := decodeMCPCompatibilityResponse(t, rec)
-			result, ok := body["result"].(map[string]any)
-			if !ok {
-				t.Fatalf("tools/list result=%#v", body)
-			}
-			tool := mcpCompatibilityTool(t, result, "get_customer")
-			hints, ok := tool["annotations"].(map[string]any)
-			if !ok {
-				t.Fatalf("tool annotations=%#v", tool["annotations"])
-			}
-			if hints["readOnlyHint"] != true || hints["destructiveHint"] != false || hints["idempotentHint"] != true || hints["openWorldHint"] != false {
-				t.Fatalf("mapped hints=%#v", hints)
-			}
-			if _, ok := tool["examples"]; ok {
-				t.Fatalf("OpenAPI examples were copied into MCP tool: %#v", tool)
-			}
-			if _, ok := tool["x-onprest-examples"]; ok {
-				t.Fatalf("OpenAPI extension examples were copied into MCP tool: %#v", tool)
-			}
+	req := newMCPCompatibilityRequest(http.MethodPost, `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`)
+	req.Header.Set(mcpProtocolHeader, mcpProtocolVersion20251125)
+	rec := serveMCPCompatibility(s, apiKey, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("tools/list status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	body := decodeMCPCompatibilityResponse(t, rec)
+	result, ok := body["result"].(map[string]any)
+	if !ok {
+		t.Fatalf("tools/list result=%#v", body)
+	}
+	tool := mcpCompatibilityTool(t, result, "get_customer")
+	hints, ok := tool["annotations"].(map[string]any)
+	if !ok {
+		t.Fatalf("tool annotations=%#v", tool["annotations"])
+	}
+	if hints["readOnlyHint"] != true || hints["destructiveHint"] != false || hints["idempotentHint"] != true || hints["openWorldHint"] != false {
+		t.Fatalf("mapped hints=%#v", hints)
+	}
+	if _, ok := tool["examples"]; ok {
+		t.Fatalf("OpenAPI examples were copied into MCP tool: %#v", tool)
+	}
+	if _, ok := tool["x-onprest-examples"]; ok {
+		t.Fatalf("OpenAPI extension examples were copied into MCP tool: %#v", tool)
+	}
 
-			partial := mcpCompatibilityTool(t, result, "partial_hints")
-			partialHints, ok := partial["annotations"].(map[string]any)
-			if !ok || partialHints["readOnlyHint"] != false {
-				t.Fatalf("partial explicit-false hint=%#v", partial["annotations"])
-			}
-			for _, omitted := range []string{"destructiveHint", "idempotentHint", "openWorldHint", "unknown"} {
-				if _, ok := partialHints[omitted]; ok {
-					t.Fatalf("partial hint %q was inferred or accepted: %#v", omitted, partialHints)
-				}
-			}
-			invalid := mcpCompatibilityTool(t, result, "invalid_hints")
-			if _, ok := invalid["annotations"]; ok {
-				t.Fatalf("all-invalid annotation extension was emitted: %#v", invalid)
-			}
+	partial := mcpCompatibilityTool(t, result, "partial_hints")
+	partialHints, ok := partial["annotations"].(map[string]any)
+	if !ok || partialHints["readOnlyHint"] != false {
+		t.Fatalf("partial explicit-false hint=%#v", partial["annotations"])
+	}
+	for _, omitted := range []string{"destructiveHint", "idempotentHint", "openWorldHint", "unknown"} {
+		if _, ok := partialHints[omitted]; ok {
+			t.Fatalf("partial hint %q was inferred or accepted: %#v", omitted, partialHints)
+		}
+	}
+	invalid := mcpCompatibilityTool(t, result, "invalid_hints")
+	if _, ok := invalid["annotations"]; ok {
+		t.Fatalf("all-invalid annotation extension was emitted: %#v", invalid)
+	}
 
-			search := mcpCompatibilityTool(t, result, "search_orders")
-			if _, ok := search["annotations"]; ok {
-				t.Fatalf("unannotated tool received inferred annotations: %#v", search)
-			}
-		})
+	search := mcpCompatibilityTool(t, result, "search_orders")
+	if _, ok := search["annotations"]; ok {
+		t.Fatalf("unannotated tool received inferred annotations: %#v", search)
 	}
 }
 

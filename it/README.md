@@ -26,7 +26,7 @@ PostgreSQL operation-readiness gate. This runs the PostgreSQL integration suite 
 make test-it-release-gate
 ```
 
-Final OSS core release gate. In addition to PostgreSQL CI and interruption stability checks, it runs all-DB conformance, all four real-DB TLS contracts, MySQL special credentials, Docker operations, skip detection, and testcontainers residue detection. [CONTRIBUTING.md](../CONTRIBUTING.md) lists when to run each suite and the CI checks that run them.
+Full Linux integration run for maintainers: every partition CI can run, with public schema validation. Contributors run `make check`, which runs the partitions CI selects for their change; [CONTRIBUTING.md](../CONTRIBUTING.md) lists the CI checks and groups.
 
 ## Support Commands
 
@@ -96,7 +96,7 @@ It also does not cover:
 
 ## Release Gate Details
 
-`make test-it-release-gate` runs the suites above. All-DB conformance uses the selection above, while the four TLS checks run the exact tests listed under `make test-it-database-tls`. The gate reads Go test JSON output and fails on test/subtest skips, then checks for leftover testcontainers resources. Logs are temporary by default; `ONPREST_IT_GATE_KEEP_LOGS=1` retains them and `ONPREST_IT_GATE_LOG_DIR` selects their directory.
+`scripts/it_release_gate.sh SUITE` runs one CI partition: `postgres-1` to `postgres-3` (the PostgreSQL suite, including one `TestPostgresDBUnreachableDuringQuery` run), `quickstart`, `db-mysql`, `db-sqlserver`, `db-oracle`, `db-tls`, `docker`, or `stability`. Without an argument it runs them all, as `make test-it-release-gate` does. `ONPREST_IT_SCHEMA_VALIDATOR=1` adds public schema validation to a single partition. The script reads Go test JSON output and fails on test/subtest skips, then checks for leftover testcontainers resources. Logs are temporary by default; `ONPREST_IT_GATE_KEEP_LOGS=1` retains them and `ONPREST_IT_GATE_LOG_DIR` selects their directory.
 
 ## Skip Policy
 

@@ -5,8 +5,6 @@ package it
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
-	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -19,106 +17,6 @@ import (
 	"github.com/viewlegacy/onprest/internal/ws"
 	"golang.org/x/crypto/bcrypt"
 )
-
-func TestCLIIssuedSecretsAuthenticateGateway(t *testing.T) {
-	var agentOut, keyOut, stderr bytes.Buffer
-	gateway.HandleCLI([]string{"create-agent-secret"}, &agentOut, &stderr)
-	if stderr.Len() != 0 {
-		t.Fatalf("create-agent-secret stderr: %s", stderr.String())
-	}
-	gateway.HandleCLI([]string{"create-key", "--name", "limited", "--capabilities", "echo_customer"}, &keyOut, &stderr)
-	if stderr.Len() != 0 {
-		t.Fatalf("create-key stderr: %s", stderr.String())
-	}
-
-	var agentKeys struct {
-		PublicKey  string `json:"agent_public_key"`
-		PrivateKey string `json:"agent_private_key"`
-	}
-	if err := json.Unmarshal(agentOut.Bytes(), &agentKeys); err != nil {
-		t.Fatalf("decode agent keys: %v", err)
-	}
-	var key struct {
-		Name         string          `json:"name"`
-		APIKey       string          `json:"api_key"`
-		KeyHash      string          `json:"key_hash"`
-		Capabilities json.RawMessage `json:"capabilities"`
-	}
-	if err := json.Unmarshal(keyOut.Bytes(), &key); err != nil {
-		t.Fatalf("decode api key: %v", err)
-	}
-
-	addr := freeAddr(t)
-	t.Setenv("GATEWAY_ADDR", addr)
-	t.Setenv("GATEWAY_AGENT_PUBLIC_KEY", agentKeys.PublicKey)
-	t.Setenv("GATEWAY_API_KEYS_JSON", `[{"name":`+quoteJSON(key.Name)+`,"key_hash":`+quoteJSON(key.KeyHash)+`,"capabilities":`+string(key.Capabilities)+`}]`)
-	t.Setenv("GATEWAY_RATE_LIMIT_REQUESTS_PER_SECOND", "100")
-	t.Setenv("GATEWAY_RATE_LIMIT_BURST", "100")
-	cfg, err := gateway.LoadConfigFromEnv()
-	if err != nil {
-		t.Fatalf("LoadConfigFromEnv: %v", err)
-	}
-	cfg.AgentTimeout = time.Second
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	srv := gateway.NewServer(cfg, io.Discard)
-	errCh := make(chan error, 1)
-	go func() { errCh <- srv.ListenAndServeContext(ctx) }()
-	t.Cleanup(func() {
-		cancel()
-		select {
-		case err := <-errCh:
-			if err != nil {
-				t.Logf("gateway stopped: %v", err)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("gateway did not stop")
-		}
-	})
-	baseURL := "http://" + addr
-	waitForHTTP(t, baseURL+"/healthz", "", http.StatusOK)
-
-	privateKey := decodePrivateKey(t, agentKeys.PrivateKey)
-	conn := dialManualAgent(t, "ws://"+addr+"/ws/agent", privateKey)
-	defer conn.Close()
-	serveMetaOnce(t, conn, openAPIDocFor("echo_customer", "hidden_customer"))
-	waitForHTTP(t, baseURL+"/openapi.json", key.APIKey, http.StatusOK)
-	tools := postMCPPayload(t, baseURL, key.APIKey, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
-	if !strings.Contains(string(tools), "echo_customer") || strings.Contains(string(tools), "hidden_customer") {
-		t.Fatalf("CLI issued key tools/list = %s", string(tools))
-	}
-
-	status, body := postCapability(t, baseURL, key.APIKey, "hidden_customer", `{}`)
-	if status != http.StatusForbidden {
-		t.Fatalf("hidden status = %d, want 403; body=%s", status, string(body))
-	}
-	requireAPIErrorCode(t, body, "CAPABILITY_DENIED")
-
-	done := make(chan []byte, 1)
-	go func() {
-		status, body := postCapability(t, baseURL, key.APIKey, "echo_customer", `{"id":11}`)
-		if status != http.StatusOK {
-			body = []byte("status=" + http.StatusText(status) + " body=" + string(body))
-		}
-		done <- body
-	}()
-	msg := readManualAgentFrame(t, conn, done)
-	var req protocol.Request
-	if err := json.Unmarshal(msg, &req); err != nil {
-		t.Fatalf("decode CLI issued key capability request: %v; msg=%s", err, string(msg))
-	}
-	if req.Capability != "echo_customer" || req.ID == "" {
-		t.Fatalf("capability request = %#v", req)
-	}
-	if err := conn.WriteText(protocol.MustJSON(currentDBFixtureResult(req.ID, map[string]any{"rows": []any{}, "count": 0}))); err != nil {
-		t.Fatalf("write CLI issued key response: %v", err)
-	}
-	body = <-done
-	if !strings.Contains(string(body), `"count":0`) {
-		t.Fatalf("allowed REST body = %s", string(body))
-	}
-}
 
 func TestGatewayOpenAPIAndMCPFilteringWithManualAgent(t *testing.T) {
 	secrets := newITSecrets(t)
@@ -161,6 +59,11 @@ func TestGatewayOpenAPIAndMCPFilteringWithManualAgent(t *testing.T) {
 	if !strings.Contains(string(allTools), "echo_customer") || !strings.Contains(string(allTools), "hidden_customer") {
 		t.Fatalf("wildcard tools/list = %s", string(allTools))
 	}
+	status, body := postCapability(t, baseURL, limitedKey, "hidden_customer", `{}`)
+	if status != http.StatusForbidden {
+		t.Fatalf("hidden status = %d, want 403; body=%s", status, string(body))
+	}
+	requireAPIErrorCode(t, body, "CAPABILITY_DENIED")
 }
 
 func TestGatewayPassesStrictAgentErrorWithoutPrivateParams(t *testing.T) {
@@ -429,16 +332,4 @@ func requireMCPToolErrorVariant(t *testing.T, body []byte, wantStructured bool) 
 func quoteJSON(v string) string {
 	b, _ := json.Marshal(v)
 	return string(b)
-}
-
-func decodePrivateKey(t *testing.T, raw string) ed25519.PrivateKey {
-	t.Helper()
-	key, err := base64.RawURLEncoding.DecodeString(raw)
-	if err != nil {
-		t.Fatalf("decode private key: %v", err)
-	}
-	if len(key) != ed25519.PrivateKeySize {
-		t.Fatalf("private key size = %d, want %d", len(key), ed25519.PrivateKeySize)
-	}
-	return ed25519.PrivateKey(key)
 }

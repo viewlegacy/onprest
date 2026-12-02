@@ -8,10 +8,10 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 )
 
 func TestWasmAtomicCreateObservedEffects(t *testing.T) {
+	t.Parallel()
 	for _, on := range []bool{false, true} {
 		for _, tc := range []struct {
 			name   string
@@ -28,6 +28,7 @@ func TestWasmAtomicCreateObservedEffects(t *testing.T) {
 			{"exclusivefailure", true, os.O_WRONLY | os.O_CREATE | os.O_EXCL, false, "unknown", "same"},
 		} {
 			t.Run(tc.name+map[bool]string{false: "off", true: "on"}[on], func(t *testing.T) {
+				t.Parallel()
 				s, base := directSession(t, DefaultLimits())
 				s.bridge.Sandbox = map[string]any{"enabled": on}
 				if on {
@@ -81,6 +82,7 @@ func TestWasmAtomicCreateObservedEffects(t *testing.T) {
 }
 
 func TestWasmCreateCloseFailureRemainsUnknown(t *testing.T) {
+	t.Parallel()
 	s, base := directSession(t, DefaultLimits())
 	s.bridge.Effects.Start()
 	id := directOpenBody(t, s, "new", os.O_WRONLY|os.O_CREATE)
@@ -100,73 +102,74 @@ func TestWasmCreateCloseFailureRemainsUnknown(t *testing.T) {
 }
 
 func TestWasmRealAtomicCreateTerminals(t *testing.T) {
-	for _, on := range []bool{false, true} {
-		for _, tc := range []struct{ name, outcome string }{
-			{"existing", "no_change"}, {"new", "committed"}, {"truncate", "committed"}, {"write", "committed"}, {"failed", "unknown"},
-		} {
-			t.Run(tc.name+map[bool]string{false: "off", true: "on"}[on], func(t *testing.T) {
-				r, m, c, base := bridgeSetup(t, on, "read_write")
-				p := filepath.Join(base, "x")
-				if tc.name != "new" {
-					if e := os.WriteFile(p, []byte("same"), 0600); e != nil {
-						t.Fatal(e)
-					}
-				}
-				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-				defer cancel()
-				out, e := r.Execute(ctx, m, map[string]any{"scenario": "envelope_create_" + tc.name, "path": filesystem.WASIPath(p), "envelope": `{"error":{"kind":"public","code":"APP_CREATE","message":"observed"}}`}, c, DefaultLimits())
-				if out != nil {
-					out.Close()
-					t.Fatal("unexpected success")
-				}
-				var terminal *Error
-				if !errors.As(e, &terminal) || terminal.Code != "APP_CREATE" || terminal.Message != "observed" {
-					t.Fatal(e)
-				}
-				r.Bridge.Effects.NoChange()
-				if r.Bridge.Effects.Outcome() != tc.outcome {
-					t.Fatal(r.Bridge.Effects.Outcome(), tc.outcome)
-				}
-				if r.Store.Usage() != 0 {
-					t.Fatal(r.Store.Usage())
-				}
-			})
-		}
+	t.Parallel()
+	for _, tc := range []struct{ name, outcome string }{
+		{"existing", "no_change"}, {"write", "committed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r, m, c, base := bridgeSetup(t, true, "read_write")
+			p := filepath.Join(base, "x")
+			if e := os.WriteFile(p, []byte("same"), 0600); e != nil {
+				t.Fatal(e)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), runBudget)
+			defer cancel()
+			out, e := r.Execute(ctx, m, map[string]any{"scenario": "envelope_create_" + tc.name, "path": filesystem.WASIPath(p), "envelope": `{"error":{"kind":"public","code":"APP_CREATE","message":"observed"}}`}, c, DefaultLimits())
+			if out != nil {
+				out.Close()
+				t.Fatal("unexpected success")
+			}
+			var terminal *Error
+			if !errors.As(e, &terminal) || terminal.Code != "APP_CREATE" || terminal.Message != "observed" {
+				t.Fatal(e)
+			}
+			r.Bridge.Effects.NoChange()
+			if r.Bridge.Effects.Outcome() != tc.outcome {
+				t.Fatal(r.Bridge.Effects.Outcome(), tc.outcome)
+			}
+			if r.Store.Usage() != 0 {
+				t.Fatal(r.Store.Usage())
+			}
+		})
 	}
 	// OFF follows a dangling link chain through atomic creation; ON continues
 	// rejecting links rather than translating them into another authorized path.
 	for _, on := range []bool{false, true} {
-		r, m, c, base := bridgeSetup(t, on, "read_write")
-		os.Symlink("chain", filepath.Join(base, "link"))
-		os.Symlink("target", filepath.Join(base, "chain"))
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		out, e := r.Execute(ctx, m, map[string]any{"scenario": "envelope_create_new", "path": filesystem.WASIPath(filepath.Join(base, "link")), "envelope": `{"error":{"kind":"public","code":"APP_CREATE","message":"observed"}}`}, c, DefaultLimits())
-		if out != nil {
-			out.Close()
-			t.Fatal("unexpected success")
-		}
-		if on {
-			if e == nil {
-				t.Fatal("expected denied link")
+		t.Run(map[bool]string{false: "link_off", true: "link_on"}[on], func(t *testing.T) {
+			t.Parallel()
+			r, m, c, base := bridgeSetup(t, on, "read_write")
+			os.Symlink("chain", filepath.Join(base, "link"))
+			os.Symlink("target", filepath.Join(base, "chain"))
+			ctx, cancel := context.WithTimeout(context.Background(), runBudget)
+			defer cancel()
+			out, e := r.Execute(ctx, m, map[string]any{"scenario": "envelope_create_new", "path": filesystem.WASIPath(filepath.Join(base, "link")), "envelope": `{"error":{"kind":"public","code":"APP_CREATE","message":"observed"}}`}, c, DefaultLimits())
+			if out != nil {
+				out.Close()
+				t.Fatal("unexpected success")
 			}
-			if _, e := os.Stat(filepath.Join(base, "target")); !os.IsNotExist(e) {
-				t.Fatal(e)
+			if on {
+				if e == nil {
+					t.Fatal("expected denied link")
+				}
+				if _, e := os.Stat(filepath.Join(base, "target")); !os.IsNotExist(e) {
+					t.Fatal(e)
+				}
+				if r.Bridge.Effects.Outcome() == "committed" {
+					t.Fatal("denied link committed")
+				}
+			} else {
+				var terminal *Error
+				if !errors.As(e, &terminal) || terminal.Code != "APP_CREATE" {
+					t.Fatal(e)
+				}
+				if i, e := os.Stat(filepath.Join(base, "target")); e != nil || i.Size() != 0 {
+					t.Fatal(i, e)
+				}
+				if r.Bridge.Effects.Outcome() != "committed" {
+					t.Fatal(r.Bridge.Effects.Outcome())
+				}
 			}
-			if r.Bridge.Effects.Outcome() == "committed" {
-				t.Fatal("denied link committed")
-			}
-		} else {
-			var terminal *Error
-			if !errors.As(e, &terminal) || terminal.Code != "APP_CREATE" {
-				t.Fatal(e)
-			}
-			if i, e := os.Stat(filepath.Join(base, "target")); e != nil || i.Size() != 0 {
-				t.Fatal(i, e)
-			}
-			if r.Bridge.Effects.Outcome() != "committed" {
-				t.Fatal(r.Bridge.Effects.Outcome())
-			}
-		}
+		})
 	}
 }

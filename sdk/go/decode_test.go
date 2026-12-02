@@ -289,6 +289,39 @@ func TestRunTerminalAndReturnedReaderOwnership(t *testing.T) {
 	if called || !reflect.DeepEqual(h.terminal["error"], map[string]any{"kind": "internal", "category": "execution"}) {
 		t.Fatal(called, h.terminal)
 	}
+	var nilBytes *bytes.Reader
+	for _, test := range []struct {
+		name     string
+		handler  func() Result
+		category string
+	}{
+		{"invalid_data", func() Result { return Result{Data: make(chan int)} }, "output"},
+		{"nil_reader", func() Result {
+			return Result{Files: []File{{"nil.bin", "application/octet-stream", nilBytes}}}
+		}, "output"},
+		{"panic", func() Result { panic("private panic") }, "execution"},
+	} {
+		h := newMemoryHost()
+		run[map[string]any](strings.NewReader(`{}`), io.Discard, h, func(context.Context, map[string]any) (Result, error) {
+			return test.handler(), nil
+		})
+		if !reflect.DeepEqual(h.terminal["error"], map[string]any{"kind": "internal", "category": test.category}) {
+			t.Fatal(test.name, h.terminal)
+		}
+	}
+}
+
+func TestRunEnvelopeLimitBoundary(t *testing.T) {
+	for _, size := range []int{envelopeLimit, envelopeLimit + 1} {
+		h := newMemoryHost()
+		data := strings.Repeat("x", size-len(`{"data":"","files":[]}`))
+		run[map[string]any](strings.NewReader(`{}`), io.Discard, h, func(context.Context, map[string]any) (Result, error) {
+			return Result{Data: data}, nil
+		})
+		if size == envelopeLimit && h.terminal["data"] != data || size > envelopeLimit && !reflect.DeepEqual(h.terminal["error"], map[string]any{"kind": "internal", "category": "limit"}) {
+			t.Fatal(size, h.terminal["error"])
+		}
+	}
 }
 
 func TestReadDirPositiveControlErrors(t *testing.T) {

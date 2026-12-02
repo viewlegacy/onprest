@@ -3,12 +3,15 @@ package gateway
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"io"
 	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -113,4 +116,78 @@ func TestMCPFileDeliveryDeadlineUsesOuterContext(t *testing.T) {
 		t.Fatal("outer cancel")
 	}
 	finish()
+}
+
+func TestMCPFileResponseCapacityRefusesAndRecoversThroughHandlers(t *testing.T) {
+	gate := make(chan struct{})
+	var open sync.Once
+	release := func() { open.Do(func() { close(gate) }) }
+	defer release()
+	var entered atomic.Int32
+	s, _, apiKey, cleanup := testServerWithAgent(t, func(req agentRequest) agentResponse {
+		entered.Add(1)
+		select {
+		case <-gate:
+		case <-time.After(30 * time.Second):
+		}
+		return agentResponse{ID: req.ID, Result: json.RawMessage(`{"count":0}`)}
+	})
+	defer cleanup()
+	meta := s.capabilities["get_customer"]
+	meta.Output = testOutputMetadata()
+	s.capabilities["get_customer"] = meta
+	post := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(mcpProtocolHeader, mcpProtocolVersion20251125)
+		rec := httptest.NewRecorder()
+		s.httpSrv.Handler.ServeHTTP(rec, req)
+		return rec
+	}
+	const toolCall = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_customer","arguments":{}}}`
+	const resourceRead = `{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"onprest-file://missing"}}`
+	var holders sync.WaitGroup
+	statuses := make(chan int, maxMCPFileResponses)
+	for i := 0; i < maxMCPFileResponses; i++ {
+		holders.Add(1)
+		go func() {
+			defer holders.Done()
+			statuses <- post(toolCall).Code
+		}()
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for entered.Load() != maxMCPFileResponses {
+		if time.Now().After(deadline) {
+			t.Fatal("holders did not reach the agent", entered.Load())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	for name, body := range map[string]string{"tools/call": toolCall, "resources/read": resourceRead} {
+		rec := post(body)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("%s at capacity status = %d, body=%s", name, rec.Code, rec.Body.String())
+		}
+		assertAPIErrorMessage(t, rec.Body.Bytes(), "BUSY", "file response capacity is unavailable")
+	}
+	release()
+	holders.Wait()
+	close(statuses)
+	for status := range statuses {
+		if status != http.StatusOK {
+			t.Fatal("held response status", status)
+		}
+	}
+	if rec := post(toolCall); rec.Code != http.StatusOK {
+		t.Fatalf("tools/call after recovery status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := post(resourceRead); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"code":-32002`) {
+		t.Fatalf("resources/read after recovery status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	s.mcpResponseMu.Lock()
+	count := s.mcpResponseCount
+	s.mcpResponseMu.Unlock()
+	if count != 0 {
+		t.Fatal("response lease leaked", count)
+	}
 }

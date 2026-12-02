@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
@@ -51,24 +52,27 @@ required: [customer]`), true)
 			t.Fatal("invalid input dispatched", result, calls)
 		}
 	}
+	validator := NewServer(Config{}, io.Discard)
+	if raw, _ := json.Marshal(metadata); testMetadataError(validator, raw) != nil {
+		t.Fatal("valid metadata rejected without fetch")
+	}
 	for name, pattern := range map[string]any{"ast": source.Normalized()["properties"].(map[string]any)["customer"].(map[string]any)["pattern"], "nonstring": 42, "flag": "(?i)a", "lookaround": "(?=a)", "unicode_property": `\p{L}`} {
-		t.Run(name, func(t *testing.T) {
-			bad := source.InputMetadata()
-			bad["properties"].(map[string]any)["customer"].(map[string]any)["pattern"] = pattern
-			cap["input_schema"] = bad
-			if refresh() {
-				t.Fatal("invalid pattern metadata admitted")
-			}
-			if server.callInput(context.Background(), "get_customer", map[string]any{"customer": "Alice"}).Status != 503 || calls != 1 {
-				t.Fatal("invalid metadata dispatched")
-			}
-		})
+		bad := source.InputMetadata()
+		bad["properties"].(map[string]any)["customer"].(map[string]any)["pattern"] = pattern
+		cap["input_schema"] = bad
+		raw, _ := json.Marshal(metadata)
+		if testMetadataError(validator, raw) == nil {
+			t.Errorf("%s: invalid pattern metadata admitted", name)
+		}
 	}
 	bad := source.InputMetadata()
 	bad["properties"].(map[string]any)["customer"].(map[string]any)["remote"] = true
 	cap["input_schema"] = bad
 	if refresh() {
 		t.Fatal("unknown schema field admitted")
+	}
+	if server.callInput(context.Background(), "get_customer", map[string]any{"customer": "Alice"}).Status != 503 || calls != 1 {
+		t.Fatal("invalid metadata dispatched")
 	}
 	cap["input_schema"] = source.InputMetadata()
 	if !refresh() {

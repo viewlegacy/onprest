@@ -1,11 +1,11 @@
 import copy
 import unittest
-from ci_results import validate
+from ci_results import SELECTED_BY, validate
 
 
 def complete():
-    needs = {name: {"result": "success"} for name in ("ci", "package-candidate", "integration-linux", "service-lifecycle", "native-tests", "docs")}
-    needs["changes"] = dict(result="success", outputs=dict(core="true", native="true", docs="true"))
+    needs = {name: {"result": "success"} for name in SELECTED_BY}
+    needs["changes"] = dict(result="success", outputs={domain: "true" for domain in SELECTED_BY.values()})
     return needs
 
 
@@ -15,11 +15,11 @@ class GateResultTests(unittest.TestCase):
 
     def test_only_explicitly_unselected_jobs_may_skip(self):
         needs = complete()
-        needs["changes"]["outputs"].update(core="false", native="false")
-        for name in ("ci", "package-candidate", "integration-linux", "service-lifecycle", "native-tests"):
+        needs["changes"]["outputs"].update(package_all="false", service="false", native="false")
+        for name in ("package-candidate", "service-lifecycle", "native-tests"):
             needs[name]["result"] = "skipped"
         validate(needs)
-        needs["docs"]["result"] = "skipped"
+        needs["integration-linux"]["result"] = "skipped"
         with self.assertRaises(ValueError):
             validate(needs)
 
@@ -33,6 +33,6 @@ class GateResultTests(unittest.TestCase):
 
     def test_missing_scope_does_not_mean_unselected(self):
         needs = complete()
-        needs["changes"]["outputs"]["core"] = ""
+        needs["changes"]["outputs"]["native"] = ""
         with self.assertRaises(ValueError):
             validate(needs)

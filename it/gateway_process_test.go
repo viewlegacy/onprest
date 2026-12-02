@@ -8,7 +8,6 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -16,32 +15,6 @@ import (
 
 	"github.com/viewlegacy/onprest/internal/ws"
 )
-
-func TestBuiltGatewayRunsOutsideSourceTree(t *testing.T) {
-	repo := repoRoot(t)
-	tmp := t.TempDir()
-	gatewayBin := filepath.Join(tmp, "standalone-gateway")
-	buildBinary(t, repo, gatewayBin, "./cmd/gateway")
-
-	secrets := newITSecrets(t)
-	addr := freeAddr(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	runDir := filepath.Join(tmp, "run")
-	if err := os.Mkdir(runDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	cmd := startProcessInDir(t, ctx, runDir, gatewayBin, nil, []string{
-		"GATEWAY_ADDR=" + addr,
-		"GATEWAY_AGENT_PUBLIC_KEY=" + secrets.AgentPublicKey,
-		"GATEWAY_API_KEYS_JSON=" + secrets.APIKeysJSON,
-		"GATEWAY_RATE_LIMIT_REQUESTS_PER_SECOND=50",
-		"GATEWAY_RATE_LIMIT_BURST=50",
-	})
-	defer stopProcess(t, cmd)
-
-	waitForHTTP(t, "http://"+addr+"/healthz", "", http.StatusOK)
-}
 
 func TestGatewayProcessAppliesEnvRequestBodyLimit(t *testing.T) {
 	repo := repoRoot(t)

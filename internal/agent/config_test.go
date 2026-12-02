@@ -120,6 +120,17 @@ capabilities:
 		}
 	}
 
+	for name, valid := range map[string]string{
+		"postgres/client-certificate": fmt.Sprintf(base, "postgres", 5432, "require", "        cert_file: client.pem\n        key_file: client.key\n"),
+		"mysql/client-certificate":    fmt.Sprintf(base, "mysql", 3306, "require", "        cert_file: client.pem\n        key_file: client.key\n"),
+		"postgres/verify-ca":          fmt.Sprintf(base, "postgres", 5432, "verify-ca", "        ca_file: ca.pem\n"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := LoadCapabilityFile(writeCapabilityFixture(t, valid)); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
 	invalid := fmt.Sprintf(base, "oracle", 1521, "verify-ca", "")
 	if _, err := LoadCapabilityFile(writeCapabilityFixture(t, invalid)); err == nil {
 		t.Fatal("Oracle verify-ca unexpectedly loaded")
