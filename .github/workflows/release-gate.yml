@@ -23,8 +23,16 @@ jobs:
     timeout-minutes: 2
     outputs:
       core: ${{ steps.scope.outputs.core }}
-      native: ${{ steps.scope.outputs.native }}
       docs: ${{ steps.scope.outputs.docs }}
+      db_matrix: ${{ steps.scope.outputs.db_matrix }}
+      db_tls: ${{ steps.scope.outputs.db_tls }}
+      docker: ${{ steps.scope.outputs.docker }}
+      native: ${{ steps.scope.outputs.native }}
+      service: ${{ steps.scope.outputs.service }}
+      package_all: ${{ steps.scope.outputs.package_all }}
+      schema: ${{ steps.scope.outputs.schema }}
+      stability: ${{ steps.scope.outputs.stability }}
+      integration: ${{ steps.scope.outputs.integration }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -35,12 +43,16 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: python3 scripts/ci_changes.py
+        run: |
+          python3 scripts/ci_changes.py
+          cat "$GITHUB_OUTPUT"
 
   ci:
     needs: changes
     if: needs.changes.outputs.core == 'true'
     uses: ./.github/workflows/ci.yml
+    with:
+      schema: ${{ needs.changes.outputs.schema == 'true' }}
 
   docs:
     needs: changes
@@ -59,7 +71,8 @@ jobs:
           npm ci --no-audit --no-fund
           npm run build
 
-  package-candidate:
+  # Agents must accept the minimum_agent_version of generated Wasm modules.
+  package-linux:
     needs: changes
     if: needs.changes.outputs.core == 'true'
     runs-on: ubuntu-latest
@@ -70,29 +83,31 @@ jobs:
         with:
           go-version-file: go.mod
           cache-dependency-path: '**/go.sum'
-      # Agents must accept the minimum_agent_version of generated Wasm modules.
-      - name: Build and scan the canonical archive matrix
+      - name: Build the Linux amd64 and Quick Start archives
         env:
           VERSION: 2.0.0
           RELEASE_TAG: v2.0.0
           RELEASE_SHA: ${{ github.sha }}
           RELEASE_READY_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: make release-artifacts
+          RELEASE_TARGETS: linux/amd64
+        run: |
+          make package-release
+          mv release-dist/.archive-digests release-dist/SHA256SUMS
       - uses: actions/upload-artifact@v7
         with:
-          name: release-candidate-${{ github.sha }}
+          name: linux-candidate-${{ github.sha }}
           path: release-dist/*
           if-no-files-found: error
           retention-days: 7
 
   integration-linux:
-    needs: package-candidate
+    needs: [changes, package-linux]
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        suite: [postgres-1, postgres-2, postgres-3, postgres-4, db-postgres, db-mysql, db-sqlserver, db-oracle, docker, quickstart, stability]
+        suite: ${{ fromJSON(needs.changes.outputs.integration) }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -100,19 +115,22 @@ jobs:
           go-version-file: go.mod
           cache-dependency-path: '**/go.sum'
       - uses: actions/setup-node@v7
+        if: needs.changes.outputs.schema == 'true'
         with:
           node-version: '24'
           cache: npm
           cache-dependency-path: internal/contract/testdata/schema-validator/package-lock.json
-      - run: npm ci --ignore-scripts --no-audit --no-fund --prefix internal/contract/testdata/schema-validator
+      - if: needs.changes.outputs.schema == 'true'
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefix internal/contract/testdata/schema-validator
       - uses: actions/download-artifact@v8
         with:
-          name: release-candidate-${{ github.sha }}
+          name: linux-candidate-${{ github.sha }}
           path: release-dist
       - name: Run one integration partition with extracted distribution binaries
         env:
           RELEASE_SHA: ${{ github.sha }}
           RELEASE_READY_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          ONPREST_IT_SCHEMA_VALIDATOR: ${{ needs.changes.outputs.schema == 'true' && '1' || '0' }}
         run: |
           package_root="$RUNNER_TEMP/onprest-integration-package"
           go run ./internal/releaseverify extract \
@@ -137,8 +155,34 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  package-candidate:
+    needs: changes
+    if: needs.changes.outputs.package_all == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: '**/go.sum'
+      - name: Build and scan the canonical archive matrix
+        env:
+          VERSION: 2.0.0
+          RELEASE_TAG: v2.0.0
+          RELEASE_SHA: ${{ github.sha }}
+          RELEASE_READY_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: make release-artifacts
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-candidate-${{ github.sha }}
+          path: release-dist/*
+          if-no-files-found: error
+          retention-days: 7
+
   service-lifecycle:
-    needs: package-candidate
+    needs: [changes, package-candidate]
+    if: needs.changes.outputs.service == 'true'
     uses: ./.github/workflows/service-lifecycle.yml
     with:
       artifact-name: release-candidate-${{ github.sha }}
@@ -157,7 +201,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04-arm, macos-latest, windows-latest]
-        suite: [filesystem, author-cli, wasm-1, wasm-2]
+        suite: [filesystem, wasm-1, wasm-2]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -178,7 +222,7 @@ jobs:
   checks:
     if: always()
     runs-on: ubuntu-latest
-    needs: [changes, ci, docs, package-candidate, integration-linux, native-tests, service-lifecycle]
+    needs: [changes, ci, docs, package-linux, integration-linux, package-candidate, service-lifecycle, native-tests]
     steps:
       - uses: actions/checkout@v7
       - name: Require every selected check
@@ -189,7 +233,7 @@ jobs:
   # PR checks validate the merge result, not a taggable source-head SHA.
   # Only a full non-PR checkout can supply exact-SHA publication evidence.
   release-ready:
-    if: always() && github.event_name != 'pull_request' && needs.changes.outputs.core == 'true' && needs.changes.outputs.native == 'true'
+    if: always() && github.event_name != 'pull_request' && needs.changes.outputs.core == 'true'
     runs-on: ubuntu-latest
     needs: [changes, checks]
     steps:

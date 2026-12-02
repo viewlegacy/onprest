@@ -599,17 +599,7 @@ func (s *Server) fetchMetaFor(ac *agentConn) {
 		}
 		result := s.callAgentOn(context.Background(), ac, "meta", map[string]any{})
 		if result.OK() {
-			doc, kinds, err := metaData(result.Payload)
-			var metadata protocol.Metadata
-			if err == nil {
-				err = decodeJSONNumber(result.Payload, &metadata)
-			}
-			if err == nil {
-				err = validateMetadata(metadata)
-				if err == nil {
-					err = s.validateFileOrigin(metadata)
-				}
-			}
+			doc, kinds, metadata, err := s.acceptMetadata(result.Payload)
 			if err == nil {
 				doc = s.finalizeOpenAPI(doc)
 				s.agentMu.Lock()
@@ -653,6 +643,21 @@ func (s *Server) fetchMetaFor(ac *agentConn) {
 			backoff *= 2
 		}
 	}
+}
+
+func (s *Server) acceptMetadata(raw []byte) (map[string]any, map[string]responseKind, protocol.Metadata, error) {
+	var metadata protocol.Metadata
+	doc, kinds, err := metaData(raw)
+	if err == nil {
+		err = decodeJSONNumber(raw, &metadata)
+	}
+	if err == nil {
+		err = validateMetadata(metadata)
+	}
+	if err == nil {
+		err = s.validateFileOrigin(metadata)
+	}
+	return doc, kinds, metadata, err
 }
 
 func (s *Server) isCurrentAgent(ac *agentConn) bool {

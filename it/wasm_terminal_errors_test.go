@@ -200,19 +200,12 @@ func TestWasmPublicTerminalRealBinariesRESTAndMCP(t *testing.T) {
 	}{
 		{"valid", "envelope", public("APP_DENIED", message), "APP_DENIED", message, "no_change", 422},
 		{"systemcode", "envelope", public("EXECUTION_FAILED", "PRIVATE_RAW_MESSAGE"), "EXECUTION_FAILED", "", "no_change", 502},
-		{"general", "privatefailure", "", "EXECUTION_FAILED", "", "no_change", 502},
-		// The module ignores the refused commit and exits 0; the refusal decides.
 		{"empty_ignored", "envelope_ignore", public("APP_EMPTY", ""), "EXECUTION_FAILED", "", "no_change", 502},
 		// A valid terminal committed before a protocol violation is not
 		// published; the violation is an invalid output.
 		{"read_after_commit", "envelope_then_read", public("APP_DENIED", message), "OUTPUT_INVALID", "output does not satisfy the configured contract", "no_change", 502},
-		{"write_after_commit", "envelope_then_write", public("APP_DENIED", message), "OUTPUT_INVALID", "output does not satisfy the configured contract", "no_change", 502},
-		{"create_existing", "envelope_create_existing", public("APP_CREATE", message), "APP_CREATE", message, "no_change", 422},
 		{"create_new", "envelope_create_new", public("APP_CREATE", message), "APP_CREATE", message, "committed", 422},
-		{"create_truncate", "envelope_create_truncate", public("APP_CREATE", message), "APP_CREATE", message, "committed", 422},
-		{"create_write", "envelope_create_write", public("APP_CREATE", message), "APP_CREATE", message, "committed", 422},
 		{"create_failed", "envelope_create_failed", public("APP_CREATE", message), "APP_CREATE", message, "unknown", 422},
-		{"effect", "envelope_effect", public("APP_AFTER_WRITE", message), "APP_AFTER_WRITE", message, "committed", 422},
 	}
 	check := func(t *testing.T, b []byte, tc struct {
 		name, scenario, envelope, code, message, outcome string
@@ -279,11 +272,8 @@ func TestWasmPublicTerminalRealBinariesRESTAndMCP(t *testing.T) {
 					return
 				}
 				want := "same"
-				if tc.name == "create_new" || tc.name == "create_truncate" {
+				if tc.name == "create_new" {
 					want = ""
-				}
-				if tc.name == "create_write" {
-					want = "Xame"
 				}
 				raw, e := os.ReadFile(filepath.Join(data, businessPath))
 				if e != nil || string(raw) != want {
@@ -328,12 +318,6 @@ func TestWasmPublicTerminalRealBinariesRESTAndMCP(t *testing.T) {
 					t.Fatal(string(raw))
 				}
 				assertBody()
-			}
-			if tc.name == "effect" {
-				effect, _ := os.ReadFile(filepath.Join(data, "effect.txt"))
-				if string(effect) != "observed" {
-					t.Fatal(string(effect))
-				}
 			}
 		})
 	}

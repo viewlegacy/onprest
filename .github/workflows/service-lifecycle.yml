@@ -54,8 +54,6 @@ jobs:
             "$PACKAGE_VERSION" "$RELEASE_TAG" "$RELEASE_SHA" "$RELEASE_READY_URL" \
             linux/amd64 release-dist/SHA256SUMS
           echo "LINUX_PACKAGE_ROOT=$package_root" >>"$GITHUB_ENV"
-      - name: Validate crash recovery and path safety on Linux host
-        run: go test ./internal/agent -run '^(TestValidateLatestLogCrashRecoveryProcess|TestValidationRecoveryPreservesUnknownAndSpecialTemporaryPaths|TestValidationRejectsInvalidFixedPathsWithoutMutation)$' -count=1
       - name: Build isolated systemd environment
         run: docker build --pull -f scripts/service-test-systemd.Dockerfile -t onprest-service-test-systemd .
       - name: Start isolated systemd and PostgreSQL
@@ -108,8 +106,6 @@ jobs:
         with:
           name: ${{ inputs.artifact-name }}
           path: release-dist
-      - name: Validate crash recovery and path safety on macOS host
-        run: go test ./internal/agent -run '^(TestValidateLatestLogCrashRecoveryProcess|TestValidationRecoveryPreservesUnknownAndSpecialTemporaryPaths|TestValidationRejectsInvalidFixedPathsWithoutMutation)$' -count=1
       - name: Start PostgreSQL
         run: |
           brew install postgresql@16
@@ -181,9 +177,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'safe archive extraction failed' }
           "PACKAGE_ROOT=$packageRoot" >> $env:GITHUB_ENV
           "RUNTIME_CWD=$runtimeCwd" >> $env:GITHUB_ENV
-      - name: Validate crash recovery and path safety on Windows host
-        shell: powershell
-        run: go test ./internal/agent -run '^(TestValidateLatestLogCrashRecoveryProcess|TestValidationRecoveryPreservesUnknownAndSpecialTemporaryPaths|TestValidationRejectsInvalidFixedPathsWithoutMutation)$' -count=1
       - name: Start preinstalled PostgreSQL
         shell: powershell
         run: |

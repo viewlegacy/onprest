@@ -16,6 +16,9 @@ import (
 
 type outputSessionKey struct{}
 
+// inputRecentRetention is how long a begun input ID stays reserved after its input deadline.
+var inputRecentRetention = func(execution, transfer time.Duration) time.Duration { return execution + transfer }
+
 type inputCall struct {
 	owner               artifacts.Owner
 	request             *artifacts.Request
@@ -558,7 +561,7 @@ func (s *transportSession) begin(f protocol.Frame) {
 	runtime := s.runner.versioned.Runtime()
 	transfer, _ := time.ParseDuration(runtime["transfer_timeout"].(string))
 	execution, _ := time.ParseDuration(cap.Policy["timeout"].(string))
-	c := &inputCall{owner: owner, request: request, cap: cap, ctx: ctx, cancel: cancel, files: map[string]contract.FileValue{}, until: request.Deadline().Add(execution + transfer)}
+	c := &inputCall{owner: owner, request: request, cap: cap, ctx: ctx, cancel: cancel, files: map[string]contract.FileValue{}, until: request.Deadline().Add(inputRecentRetention(execution, transfer))}
 	s.calls[f.ID] = c
 	s.sendFrame(s.ctx, protocol.Frame{Type: "request_accept", ID: f.ID}, true, "")
 }

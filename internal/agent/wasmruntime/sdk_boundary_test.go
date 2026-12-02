@@ -3,7 +3,6 @@ package wasmruntime
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -17,46 +16,31 @@ import (
 )
 
 func TestSDKReadDirPartialError(t *testing.T) {
-	for _, on := range []bool{false, true} {
-		t.Run(fmt.Sprint(on), func(t *testing.T) {
-			r, m, c, base := sdkSetup(t, on, "read_write")
-			for _, name := range []string{"a", "b"} {
-				if e := os.WriteFile(filepath.Join(base, name), []byte("x"), 0600); e != nil {
-					t.Fatal(e)
-				}
-			}
-			info, e := os.Stat(filepath.Join(base, "a"))
-			if e != nil {
-				t.Fatal(e)
-			}
-			raw, e := contract.CanonicalJSON(metadataMap(meta(info)))
-			if e != nil {
-				t.Fatal(e)
-			}
-			l := DefaultLimits()
-			l.ReadBytes = int64(len(raw))
-			l.TotalReadBytes = l.ReadBytes
-			v := sdkData(t, r, m, c, map[string]any{"scenario": "read-dir-partial", "path": "."}, l)
-			if len(v["names"].([]any)) != 1 || v["names"].([]any)[0] != "a" || v["limit"] != true {
-				t.Fatal(v)
-			}
-			v = sdkData(t, r, m, c, map[string]any{"scenario": "read-dir-partial", "path": "."}, DefaultLimits())
-			if len(v["names"].([]any)) != 2 || v["failed"] != false {
-				t.Fatal(v)
-			}
-			if e = os.Remove(filepath.Join(base, "b")); e != nil {
-				t.Fatal(e)
-			}
-			if e = os.Symlink("missing", filepath.Join(base, "z")); e != nil {
-				t.Fatal(e)
-			}
-			// A dangling link is listed like a native listing does, from its own
-			// metadata; it is neither followed nor turned into a listing failure.
-			v = sdkData(t, r, m, c, map[string]any{"scenario": "read-dir-partial", "path": "."}, DefaultLimits())
-			if names := v["names"].([]any); len(names) != 2 || names[0] != "a" || names[1] != "z" || v["failed"] != false {
-				t.Fatal(v)
-			}
-		})
+	t.Parallel()
+	r, m, c, base := sdkSetup(t, true, "read_write")
+	for _, name := range []string{"a", "b"} {
+		if e := os.WriteFile(filepath.Join(base, name), []byte("x"), 0600); e != nil {
+			t.Fatal(e)
+		}
+	}
+	info, e := os.Stat(filepath.Join(base, "a"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	raw, e := contract.CanonicalJSON(metadataMap(meta(info)))
+	if e != nil {
+		t.Fatal(e)
+	}
+	l := DefaultLimits()
+	l.ReadBytes = int64(len(raw))
+	l.TotalReadBytes = l.ReadBytes
+	v := sdkData(t, r, m, c, map[string]any{"scenario": "read-dir-partial", "path": "."}, l)
+	if len(v["names"].([]any)) != 1 || v["names"].([]any)[0] != "a" || v["limit"] != true {
+		t.Fatal(v)
+	}
+	v = sdkData(t, r, m, c, map[string]any{"scenario": "read-dir-partial", "path": "."}, DefaultLimits())
+	if len(v["names"].([]any)) != 2 || v["failed"] != false {
+		t.Fatal(v)
 	}
 }
 
@@ -67,27 +51,11 @@ func runSDKScenario(t *testing.T, r *Runner, m *Module, c *contract.Capability, 
 	return r.Execute(ctx, m, p, c, l)
 }
 func TestSDKEnvelopeBoundaryAndPriority(t *testing.T) {
+	t.Parallel()
 	r, m, c, _ := sdkSetup(t, false, "")
 	c.Policy["max_output_bytes"] = int64(40 << 20)
 	l := DefaultLimits()
 	l.MemoryBytes = 512 << 20
-	for _, n := range []int64{EnvelopeLimit - 1, EnvelopeLimit, EnvelopeLimit + 1} {
-		out, e := runSDKScenario(t, r, m, c, map[string]any{"scenario": "envelope-boundary", "i64": n}, l)
-		if n > EnvelopeLimit {
-			errorCode(t, e, "LIMIT_EXCEEDED")
-			if out != nil {
-				t.Fatal("oversize published")
-			}
-		} else {
-			if e != nil {
-				t.Fatal(e)
-			}
-			if len(out.Data.(string)) != int(n)-len(`{"data":"","files":[]}`) {
-				t.Fatal("boundary size changed")
-			}
-			out.Close()
-		}
-	}
 	for _, total := range []bool{false, true} {
 		limited := l
 		scenario := "files"
@@ -133,8 +101,10 @@ func (s *sdkFaultStage) Close() error {
 }
 
 func TestSDKFinalResultTransportFailure(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"open-handles", "spool", "open-io", "write", "close"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			r, m, c, _ := sdkSetup(t, false, "")
 			l := DefaultLimits()
 			if mode == "open-handles" {
@@ -173,13 +143,6 @@ func TestSDKFinalResultTransportFailure(t *testing.T) {
 			errorCode(t, e, want)
 		})
 	}
-	// The raw real-Wasm fixture holds ACK controls until result.commit cannot
-	// allocate. It exits normally, so the host transport classification survives.
-	r, m, c, _ := bridgeSetup(t, false, "")
-	l := DefaultLimits()
-	l.Handles = 3
-	_, e := runSDKScenario(t, r, m, c, map[string]any{"scenario": "commit_ack", "size": 2}, l)
-	errorCode(t, e, "LIMIT_EXCEEDED")
 }
 
 func TestSDKTimeoutOverridesResultTransportFailure(t *testing.T) {

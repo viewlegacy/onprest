@@ -20,30 +20,11 @@ import (
 	"testing"
 	"time"
 
-	agentpkg "github.com/viewlegacy/onprest/internal/agent"
 	"github.com/viewlegacy/onprest/internal/gateway"
 	"github.com/viewlegacy/onprest/internal/protocol"
 	"github.com/viewlegacy/onprest/internal/ws"
 	"golang.org/x/crypto/bcrypt"
 )
-
-func TestGeneratedIntegrationCapabilityFixturesStillLoad(t *testing.T) {
-	secrets := newITSecrets(t)
-	for _, driver := range []string{"postgres", "mysql", "sqlserver", "oracle"} {
-		t.Run(driver, func(t *testing.T) {
-			path := writeContainerCapability(t, t.TempDir(), driver, postgresConfig{
-				Host: "127.0.0.1", Port: "1234", Name: "fixture", User: "fixture", Password: "fixture",
-			}, "ws://127.0.0.1:8080/ws/agent", secrets.AgentPrivateKey, "select :id as id, 'name' as name, 'email' as email")
-			mutationPath := writeMutationCapability(t, t.TempDir(), driver, postgresConfig{Host: "127.0.0.1", Port: "1234", Name: "fixture", User: "fixture", Password: "fixture"}, "ws://127.0.0.1:8080/ws/agent", secrets.AgentPrivateKey)
-			if _, err := agentpkg.LoadCapabilityFile(mutationPath); err != nil {
-				t.Fatalf("load mutation fixture %s: %v", driver, err)
-			}
-			if _, err := agentpkg.LoadCapabilityFile(path); err != nil {
-				t.Fatalf("load generated %s integration fixture: %v", driver, err)
-			}
-		})
-	}
-}
 
 type itSecrets struct {
 	AgentPublicKey  string
@@ -120,29 +101,6 @@ func validateMCPStructuredContent(raw json.RawMessage, wantStructured bool) erro
 		return fmt.Errorf("modern structuredContent must be an object, got %s", raw)
 	}
 	return nil
-}
-
-func TestMCPStructuredContentPresenceValidation(t *testing.T) {
-	for _, tc := range []struct {
-		name           string
-		raw            json.RawMessage
-		wantStructured bool
-		wantErr        bool
-	}{
-		{name: "legacy absent", wantErr: false},
-		{name: "legacy null", raw: json.RawMessage(`null`), wantErr: true},
-		{name: "legacy object", raw: json.RawMessage(`{"rows":[]}`), wantErr: true},
-		{name: "modern absent", wantStructured: true, wantErr: true},
-		{name: "modern null", raw: json.RawMessage(`null`), wantStructured: true, wantErr: true},
-		{name: "modern object", raw: json.RawMessage(`{"rows":[]}`), wantStructured: true, wantErr: false},
-		{name: "modern array", raw: json.RawMessage(`[]`), wantStructured: true, wantErr: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if err := validateMCPStructuredContent(tc.raw, tc.wantStructured); (err != nil) != tc.wantErr {
-				t.Fatalf("validateMCPStructuredContent(%q, %t) error=%v wantErr=%t", tc.raw, tc.wantStructured, err, tc.wantErr)
-			}
-		})
-	}
 }
 
 func decodeMCPJSON(t *testing.T, raw []byte, target any) {

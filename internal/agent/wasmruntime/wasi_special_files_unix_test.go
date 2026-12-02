@@ -12,12 +12,11 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 )
 
 func runScenarioSteps(t *testing.T, r *Runner, m *Module, c *contract.Capability, scenario string, steps []any) []any {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), runBudget)
 	defer cancel()
 	out, e := r.Execute(ctx, m, map[string]any{"scenario": scenario, "steps": steps}, c, DefaultLimits())
 	if e != nil {
@@ -28,9 +27,11 @@ func runScenarioSteps(t *testing.T, r *Runner, m *Module, c *contract.Capability
 }
 
 func TestWasmSpecialMutationHostAndRaw(t *testing.T) {
+	t.Parallel()
 	for _, on := range []bool{false, true} {
 		for _, socket := range []bool{false, true} {
 			t.Run(map[bool]string{false: "off", true: "on"}[on]+map[bool]string{false: "fifo", true: "socket"}[socket], func(t *testing.T) {
+				t.Parallel()
 				r, m, c, base := bridgeSetup(t, on, "read_write")
 				short, e := os.MkdirTemp("/tmp", "wasm-special-")
 				if e != nil {
@@ -111,6 +112,7 @@ func TestWasmSpecialMutationHostAndRaw(t *testing.T) {
 }
 
 func TestWasmOrdinarySymlinkAndFailureSemantics(t *testing.T) {
+	t.Parallel()
 	for _, raw := range []bool{false, true} {
 		r, m, c, base := bridgeSetup(t, false, "")
 		scenario := "bridge"
@@ -212,6 +214,7 @@ func TestWasmOrdinarySymlinkAndFailureSemantics(t *testing.T) {
 }
 
 func TestWasmSpecialFailureSingleOperation(t *testing.T) {
+	t.Parallel()
 	for _, on := range []bool{false, true} {
 		l := DefaultLimits()
 		l.FileOperations = 1

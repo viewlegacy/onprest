@@ -10,8 +10,10 @@ import (
 )
 
 func TestWasmBridgeSpecialFilesFailClosedBeforeBlocking(t *testing.T) {
+	t.Parallel()
 	for _, on := range []bool{false, true} {
 		t.Run(map[bool]string{false: "off", true: "on"}[on], func(t *testing.T) {
+			t.Parallel()
 			r, m, c, base := bridgeSetup(t, on, "read_write")
 			fifo := filepath.Join(base, "fifo")
 			if e := unix.Mkfifo(fifo, 0600); e != nil {
